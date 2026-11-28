@@ -279,11 +279,27 @@ export default class Worktree extends View {
   }
 
   async create() {
-    const list = this.repo ? await checkouts(this.repo, this.on) : [];
-    if (!this.wantsWorktree()) {
-      const fallback = this.repo?.linked ? `${this.repo.name} / ${this.repo.top.split("/").pop()}` : null;
+    // Read before any await: the folder picker can change these while git runs.
+    const { repo, folder } = this;
+    const worktree = this.wantsWorktree();
+    const typedName = this.text.trim();
+    const list = repo ? await checkouts(repo, this.on) : [];
+    if (!repo) {
       // A typed name asks for a new space in this folder (topic spaces); empty reuses one.
-      this.show(this.repo?.top ?? this.folder, this.text.trim() || fallback, list, Boolean(this.text.trim()));
+      this.show(folder, typedName || null, list, Boolean(typedName));
+      return "";
+    }
+    if (!worktree) {
+      // Always a new space on main: the checkout that has it, else the main checkout switched to it.
+      const held = list.find((c) => c.branch === "main");
+      if (!held) {
+        const dirty = await git(repo.main, ["--no-optional-locks", "status", "--porcelain", "--untracked-files=no"], this.on);
+        if (!dirty.ok) return dirty.err || "git status failed.";
+        if (dirty.out) return `${tilde(repo.main, this.userHome ?? "")} has uncommitted changes; commit or stash them to switch it to main.`;
+        const r = await git(repo.main, ["switch", "main"], this.on, 600_000);
+        if (!r.ok) return r.err || "git switch main failed.";
+      }
+      this.show(held?.path ?? repo.main, typedName || (held ? this.spaceName(held) : null), list, true);
       return "";
     }
     // The typed space name also names the folder and its claude/<name> branch (Claude
@@ -679,7 +695,9 @@ export default class Worktree extends View {
               : `Closes the space and deletes ${tilde(r.top, this.userHome)}. The branch stays.`
           : worktree
             ? `Creates a worktree in ${tilde(ROOT(r.main), this.userHome)}/ from the latest origin/main and opens it in a new space. Leave the name empty for a generated one.`
-            : `Opens a new space in ${folderText}.${r === null ? " It isn't a git repository, so it can't have worktrees." : ""}`;
+            : r
+              ? `Opens a new space on main. If no checkout has main, switches ${tilde(r.main, this.userHome)} to it.`
+              : `Opens a new space in ${folderText}. It isn't a git repository, so it can't have worktrees.`;
     const blocked = this.blocked();
     // The folder to start from and the Worktree checkbox.
     const picker = h_flex()
