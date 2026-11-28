@@ -5,7 +5,7 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { run, props, closeOverlay, openOverlay, theme, keys, terminals, spaces, panes, exec } from "herdr";
+import { run, props, closeOverlay, openOverlay, theme, keys, terminals, spaces, panes, exec, shared, setShared } from "herdr";
 
 // Where a space is now: its first terminal's live folder, else where it was made.
 function place(s) {
@@ -60,12 +60,16 @@ function items(p, git) {
         ["New tab", "tab.new", { space: tg.space }],
         ["Close", "tab.close", { id: tg.id }],
       ];
-    case "space":
+    case "space": {
+      const pinned = (shared("space.pinned") ?? []).includes(tg.id);
       return [
         ["Rename", "space.rename", { id: tg.id }],
+        [pinned ? "Unpin" : "Pin", "space.pin", { id: tg.id }],
         ...(git === "linked" ? [["Remove worktree", "worktree", { space: tg.id, action: "remove" }]] : []),
-        ["Close", "space.close", { id: tg.id }],
+        // Pinned or not; Herdr asks first, and spaces-pr drops the pin once it's gone.
+        ["Delete space", "space.close", { id: tg.id }],
       ];
+    }
     default:
       return [
         ["New space", "space.new", {}],
@@ -79,9 +83,11 @@ function items(p, git) {
 }
 
 function menuIcon(command) {
-  const name = command.endsWith(".close") ? "x" : command.endsWith(".rename") ? "square-pen" : command.endsWith(".new") ? "plus" : command === "worktree" ? "git-branch" : command === "app.help" ? "terminal" : command === "app.theme" ? "settings" : command === "pane.split" ? "panel-right" : command === "pane.zoom" ? "square" : "terminal";
+  const name = command.endsWith(".close") ? "x" : command.endsWith(".rename") ? "square-pen" : command.endsWith(".new") ? "plus" : command === "worktree" ? "git-branch" : command === "space.pin" ? "pin" : command === "app.help" ? "terminal" : command === "app.theme" ? "settings" : command === "pane.split" ? "panel-right" : command === "pane.zoom" ? "square" : "terminal";
   return `mods/workspace-chrome/${name}.svg`;
 }
+
+const HOME = "my-space-home"; // a pinned space's Home tab (spaces-pr keeps one)
 
 // The key bound to a command, for the hint on the right.
 function shortcut(name, args) {
@@ -111,7 +117,21 @@ export default class Menu extends View {
     const it = items(props(), this.git)[i];
     if (!it) return;
     closeOverlay(props()?.overlay);
-    if (it[1] === "worktree") openOverlay({ mod: "claude-worktree", kind: "dialog", ...(it[2].action === "open" ? { width: 560, height: 480 } : { width: 440, height: 320 }), props: it[2] });
+    const pinned = shared("space.pinned") ?? [];
+    if (it[1] === "space.pin") {
+      const id = it[2].id;
+      const tabs = spaces().find((s) => s.id === id)?.tabs ?? [];
+      const own = panes().filter((p) => tabs.some((t) => t.id === p.tab));
+      const homes = own.filter((p) => p.mod === HOME);
+      if (pinned.includes(id)) {
+        setShared("space.pinned", pinned.filter((x) => x !== id));
+        // Only Home panes go, and only while another pane keeps the space open.
+        if (own.length > homes.length) for (const h of homes) run("pane.close", { pane: h.pane });
+      } else {
+        setShared("space.pinned", [...pinned, id]);
+        if (!homes.length) run("tab.new", { space: id, name: "Home", mod: HOME, props: { space: id }, focus: false });
+      }
+    } else if (it[1] === "worktree") openOverlay({ mod: "claude-worktree", kind: "dialog", ...(it[2].action === "open" ? { width: 560, height: 480 } : { width: 440, height: 320 }), props: it[2] });
     else run(it[1], it[2]);
   }
 

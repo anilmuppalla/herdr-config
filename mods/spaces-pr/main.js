@@ -40,6 +40,7 @@ const PR_TTL = 300000; // how long a branch's PR lookup (gh) is reused
 // Claude artifacts per space, written by ~/.claude/hooks/herdr-metadata.py on each publish.
 const ARTIFACTS_DIR = `${home()}/.cache/herdr-claude/spaces`;
 const CURSOR = "/Applications/Cursor.app/Contents/Resources/app/bin/cursor";
+const HOME = "my-space-home"; // a pinned space's Home tab
 const ARTIFACTS_SHOWN = 5; // the latest few under each space
 
 // What a stored color name looks like on an avatar (the same in every mod
@@ -76,6 +77,7 @@ export default class Spaces extends View {
     this.reconnecting = JSON.parse(localStorage.getItem("machines.reconnecting") ?? "{}");
     for (const state of Object.values(this.reconnecting)) state.busy = false;
     this.folded = new Set(JSON.parse(localStorage.getItem("machines.folded") ?? "[]"));
+    this.anchoring = {}; // pinned space -> when its Home tab was asked for
     this.artifacts = {}; // space -> [{ url, name }], oldest first
     this.loadArtifacts(cx);
     cx.timer.every(5000, cx => this.loadArtifacts(cx));
@@ -89,9 +91,31 @@ export default class Spaces extends View {
     const now = Date.now();
     const sp = spaces();
     for (const s of sp) if (!this.shown.has(s.id)) this.born[s.id] ??= now;
-    const due = this.due(now, sp, panes());
+    const ps = panes();
+    this.anchor(now, sp, ps);
+    const due = this.due(now, sp, ps);
     if (due.size) this.refreshGit(due, cx);
     if (sp.some((s) => !this.shown.has(s.id)) || this.orderingDue(now)) cx.notify();
+  }
+
+  // A pinned space (my-menu's Pin) always has a Home tab, so closing its last
+  // terminal tab leaves the space open. Pins of spaces gone from a machine whose
+  // layout is readable are dropped.
+  anchor(now, sp, ps) {
+    const pinned = shared("space.pinned") ?? [];
+    if (!pinned.length) return;
+    const ready = (machine) => machines().find((m) => (m.name ?? null) === (machine ?? null))?.layout === "ready";
+    const ids = new Set(sp.map((s) => s.id));
+    const kept = pinned.filter((id) => ids.has(id) || !ready(id.includes("/") ? id.split("/")[0] : null));
+    if (kept.length !== pinned.length) setShared("space.pinned", kept);
+    const homes = new Set(ps.filter((p) => p.mod === HOME).map((p) => p.tab));
+    for (const s of sp) {
+      if (!kept.includes(s.id) || s.tabs.some((t) => homes.has(t.id))) { delete this.anchoring[s.id]; continue; }
+      // Wait for the last one to show up before asking again.
+      if (!ready(s.machine) || now - (this.anchoring[s.id] ?? 0) < 5000) continue;
+      this.anchoring[s.id] = now;
+      run("tab.new", { space: s.id, name: "Home", mod: HOME, props: { space: s.id }, focus: false });
+    }
   }
 
   // Places whose git could have changed: new ones (a new space, a cd), where a
@@ -320,10 +344,14 @@ export default class Spaces extends View {
     const ready = (w) => this.shown.has(w.id) || where(w, ps) in this.git || Date.now() - (this.born[w.id] ??= Date.now()) > 1500;
     for (const w of sp) if (!this.shown.has(w.id) && ready(w)) this.shown.add(w.id);
     // known: git has answered for this place (a repo or not), so its avatar icon is settled.
+    // Pinned spaces first within their machine (space.move can't leave it).
+    const pinned = new Set(shared("space.pinned") ?? []);
+    const block = (w) => sp.findIndex((s) => (s.machine ?? null) === (w.machine ?? null));
     const out = sp.map((w, i) => {
       const k = where(w, ps), g = this.git[k] ?? null;
       return { w, i, g, known: Boolean(g) || (k in this.git && !this.unsure.has(k)), tree: null };
-    });
+    }).sort((a, b) => block(a.w) - block(b.w) || pinned.has(b.w.id) - pinned.has(a.w.id) || a.i - b.i)
+      .map((r, i) => ({ ...r, i }));
     // Simulate the batch so later indexes include earlier moves. An attempted
     // write can lose a sync conflict: allow the echo to settle before retrying.
     const order = sp.map(w => w.id);
@@ -501,7 +529,8 @@ export default class Spaces extends View {
               .on_click((_e, cx) => { cx.stop_propagation(); exec(CURSOR, [g.top]).catch(() => {}); }))
             .child(done ? svg("mods/workspace-chrome/check.svg").size(12).text_color("#ffffff")
               : known ? svg(`mods/spaces-pr/${g ? "code" : "labs"}.svg`).size(12).text_color("#ffffff") : [...w.name][0]?.toUpperCase() ?? "?")))
-          .child(div().flex_1().min_w(0).truncate().text_color(done ? t.dim : t.foreground).child(w.name)),
+          .child(div().flex_1().min_w(0).truncate().text_color(done ? t.dim : t.foreground).child(w.name))
+          .when((shared("space.pinned") ?? []).includes(w.id), el => el.child(svg("mods/workspace-chrome/pin.svg").size(11).flex_none().text_color(t.dim))),
       )
       .when(Boolean(line), (el) => el.child(h_flex().mt(2).pl(tree ? 44 : 27).min_w(0).child(line))))
       .children(this.artifactLines(w, t));
