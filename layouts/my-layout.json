@@ -202,6 +202,14 @@
       },
       "edge": "right",
       "align": "center"
+    },
+    {
+      "id": "worktree-create",
+      "content": {
+        "mod": "my-worktree-create"
+      },
+      "edge": "right",
+      "align": "center"
     }
   ],
   "titlebar": "none",

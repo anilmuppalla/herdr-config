@@ -3,7 +3,7 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Scrollbar } from "gpui-base";
-import { run, props as rawProps, closeOverlay, theme, spaces, panes, exec, home, focused, readTextFile, pickFolder } from "herdr";
+import { run, props as rawProps, closeOverlay, theme, spaces, panes, exec, home, focused, readTextFile, pickFolder, shared, setShared, notify } from "herdr";
 
 // Opened from a key (mod.open) there are no props: make a new worktree of the focused space.
 const props = () => {
@@ -322,19 +322,15 @@ export default class Worktree extends View {
       return "";
     }
     const path = `${ROOT(this.repo.main)}/${name}`;
-    const exists = (await git(this.repo.main, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`], this.on)).ok;
-    // A new branch starts from the remote's default branch, fetched now, never from
-    // whatever this space has checked out. No remote: the local main.
-    const head = exists ? null : await git(this.repo.main, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], this.on);
-    const base = head?.ok ? head.out : "main";
-    if (head?.ok) await git(this.repo.main, ["fetch", "origin", base.replace(/^origin\//, "")], this.on, 600_000);
-    // --no-track: the new branch's upstream is set on its first push, not to main.
-    const add = exists ? ["worktree", "add", path, branch] : ["worktree", "add", "--no-track", "-b", branch, path, base];
-    const r = await git(this.repo.top, add, this.on, 600_000);
-    if (!r.ok) return r.err || "git worktree add failed.";
     // The typed name, kept for when it's reopened; else "repo / worktree" so every panel says both.
     if (typed && !asked) saveName(path, typed);
-    this.show(path, typed && !asked ? typed : `${this.repo.name} / ${name}`, list);
+    const spaceName = typed && !asked ? typed : `${this.repo.name} / ${name}`;
+    // my-worktree-create fetches, adds the worktree and opens its space in the
+    // background, so the dialog closes now.
+    const p = props();
+    const job = { main: this.repo.main, top: this.repo.top, path, branch, name: spaceName, on: this.on ?? null, tab: p.tab, argv: p.argv };
+    setShared("worktree.jobs", [...(shared("worktree.jobs") ?? []), job]);
+    notify({ title: `Creating worktree ${spaceName}`, body: "Its space appears in the sidebar when it's ready.", level: "info", timeout: 3000 });
     return "";
   }
 
@@ -694,7 +690,7 @@ export default class Worktree extends View {
               ? "This is the repository's main checkout, not a worktree."
               : `Closes the space and deletes ${tilde(r.top, this.userHome)}. The branch stays.`
           : worktree
-            ? `Creates a worktree in ${tilde(ROOT(r.main), this.userHome)}/ from the latest origin/main and opens it in a new space. Leave the name empty for a generated one.`
+            ? `Creates a worktree in ${tilde(ROOT(r.main), this.userHome)}/ from the latest origin/main in the background; its space appears in the sidebar when ready. Leave the name empty for a generated one.`
             : r
               ? `Opens a new space on main. If no checkout has main, switches ${tilde(r.main, this.userHome)} to it.`
               : `Opens a new space in ${folderText}. It isn't a git repository, so it can't have worktrees.`;
