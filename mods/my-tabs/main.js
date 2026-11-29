@@ -46,11 +46,23 @@ export default class Tabs extends View {
     localStorage.setItem("panels", JSON.stringify(this.panels));
   }
 
+  // Herdr selects the tab to the right when the selected tab closes: select the one that
+  // was on its left instead (the new first tab if it was first).
+  selectLeftOnClose(space, shown) {
+    const last = this.lastTabs;
+    this.lastTabs = space && { space: space.id, ids: shown.map(tab => tab.id), selected: shown.find(tab => tab.active)?.id };
+    if (!last || !space || last.space !== space.id || !last.selected || space.tabs.some(tab => tab.id === last.selected)) return;
+    const open = new Set(shown.map(tab => tab.id));
+    const left = last.ids.slice(0, last.ids.indexOf(last.selected)).reverse().find(id => open.has(id)) ?? shown[0]?.id;
+    if (left && left !== this.lastTabs.selected) run("tab.select", { id: left });
+  }
+
   render() {
     const t = theme();
     const space = spaces().find(p => p.active);
     // Settled tabs are put away: a pinned space's Home while other tabs are open.
     const shown = (space?.tabs ?? []).filter(tab => !tab.settled);
+    this.selectLeftOnClose(space, shown);
     const active = shown.findIndex(tab => tab.active);
     const selected = shown[active]?.id;
     if (selected !== this.selected || active !== this.selectedIndex) {
