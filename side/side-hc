@@ -13,7 +13,13 @@ resolved first and must carry `herdr.space=<that space>`.
   side-hc send <t> <text>        type a message when it is idle (never --force)
   side-hc interrupt <t>          press its stop key
   side-hc kill <t>               end it
-  side-hc new <name> [task]      start Claude in a new tab of this space
+  side-hc new <name> [--folder <path>] [task]
+                                 start Claude in a new tab of this space, in the space
+                                 folder or one of its git worktrees (--folder)
+  side-hc check <mod folder>     herdr-app check, for a mod inside the space or its worktrees
+  side-hc status                 herdr-app status: layout, focus, errors from files and mods
+  side-hc shot [file.png]        herdr-app shot; the file goes under /tmp, the temp folder or
+                                 this orchestrator's own folder, never in the repo
 """
 
 from __future__ import annotations  # Herdr may run macOS's Python 3.9
@@ -22,6 +28,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 
 
 def fail(message: str) -> None:
@@ -59,6 +66,26 @@ def run(*args: str) -> None:
     sys.exit(subprocess.run(["hc", *args]).returncode)
 
 
+def space_folder(space: str) -> str | None:
+    return next((s["folder"] for s in json.loads(subprocess.run(
+        ["herdr-app", "ls"], capture_output=True, text=True, timeout=30).stdout or "{}").get("spaces", [])
+        if s["id"] == space), None)
+
+
+def roots(folder: str | None) -> list[str]:
+    """The space folder and its git worktrees, as real paths."""
+    if not folder:
+        fail("can't find this space's folder")
+    r = subprocess.run(["git", "-C", folder, "worktree", "list", "--porcelain", "-z"],
+                       capture_output=True, text=True, timeout=30)
+    worktrees = [field[len("worktree "):] for field in r.stdout.split("\0") if field.startswith("worktree ")]
+    return [os.path.realpath(p) for p in [folder, *worktrees]]
+
+
+def under(path: str, parents: list[str]) -> bool:
+    return any(os.path.commonpath([path, p]) == p for p in parents)
+
+
 def main(argv: list[str]) -> None:
     if not argv or argv[0] in ("-h", "--help", "help"):
         print(__doc__.split("\n\n", 2)[2])
@@ -68,17 +95,46 @@ def main(argv: list[str]) -> None:
     if command == "ls":
         run("ls", "--label", f"herdr.space={space}", "--json")
     if command == "new":
-        if not 1 <= len(rest) <= 2:
-            fail("usage: side-hc new <name> [task]")
-        folder = next((s["folder"] for s in json.loads(subprocess.run(
-            ["herdr-app", "ls"], capture_output=True, text=True, timeout=30).stdout or "{}").get("spaces", [])
-            if s["id"] == space), None)
-        args = {"space": space, "argv": ["claude"], "name": rest[0], "focus": False}
+        if not rest:
+            fail("usage: side-hc new <name> [--folder <path>] [task]")
+        name, rest = rest[0], rest[1:]
+        folder = space_folder(space)
+        if rest[:1] == ["--folder"] and len(rest) >= 2:
+            # A relative path is taken from the space folder; either way the real path must
+            # be the space folder itself or one of its worktrees, not a folder inside them.
+            allowed = roots(folder)
+            asked = os.path.realpath(os.path.join(allowed[0], rest[1]))
+            if asked not in allowed:
+                fail(f"{rest[1]} is not this space's folder or one of its git worktrees"
+                     " (git worktree list in the space folder)")
+            folder, rest = asked, rest[2:]
+        if len(rest) > 1 or rest == ["--folder"]:
+            fail("usage: side-hc new <name> [--folder <path>] [task]")
+        args = {"space": space, "argv": ["claude"], "name": name, "focus": False}
         if folder:
             args["folder"] = folder
-        if len(rest) == 2:
-            args["task"] = rest[1]
+        if rest:
+            args["task"] = rest[0]
         sys.exit(subprocess.run(["herdr-app", "do", "tab.new", json.dumps(args)]).returncode)
+    if command == "status" and not rest:
+        sys.exit(subprocess.run(["herdr-app", "status"]).returncode)
+    if command == "check" and len(rest) == 1:
+        allowed = roots(space_folder(space))
+        mod = os.path.realpath(os.path.join(allowed[0], rest[0]))
+        if not under(mod, allowed):
+            fail(f"{rest[0]} is not inside this space's folder or its git worktrees")
+        sys.exit(subprocess.run(["herdr-app", "check", mod]).returncode)
+    if command == "shot" and len(rest) <= 1:
+        # Without a file, herdr-shot.png in this orchestrator's own folder, never wherever
+        # the shell happens to be. The real path is checked either way (it may be a symlink).
+        own = os.path.realpath(os.path.expanduser(f"~/.claude/herdr-side/{space}"))
+        asked = rest[0] if rest else "herdr-shot.png"
+        target = os.path.realpath(os.path.join(own, asked))
+        allowed = [os.path.realpath(p) for p in ("/tmp", tempfile.gettempdir(), own)]
+        if not under(target, allowed) or under(target, roots(space_folder(space))):
+            fail(f"{asked} must be under /tmp, {tempfile.gettempdir()} or {own},"
+                 " and not inside the space's repo")
+        sys.exit(subprocess.run(["herdr-app", "shot", target]).returncode)
     if not rest:
         fail(f"usage: side-hc {command} <terminal> ...")
     t = member(space, rest[0])

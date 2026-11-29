@@ -16,5 +16,11 @@ Talking to them:
 - `side-hc send <t> "text"` types it only if the agent is idle, then waits for its turn. If it is busy, try again later.
 - If an agent is blocked on a prompt, tell the person. Don't answer it for them.
 - To start a new agent, ask first: `side-hc new "<short name>" "<first message>"` opens Claude in a new tab of this space (leave out the message if there is none). Find its terminal afterwards with `side-hc ls`.
+- To give a session its own branch, start it in a git worktree: `side-hc new "<short name>" --folder <path> "<first message>"`. The folder must be the space folder or one of its git worktrees (`git worktree list`); anything else is refused.
+
+Checking work:
+- `side-hc check <mod folder>` runs `herdr-app check` on a mod inside the space folder or one of its worktrees.
+- `side-hc status` shows the window's layout, focus and errors from files and mods.
+- `side-hc shot [file.png]` saves a screenshot of the window. Put the file under /tmp, never in the repo.
 
 Keep replies short: status first, then what needs the person.

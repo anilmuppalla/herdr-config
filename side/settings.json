@@ -8,6 +8,10 @@
       "Bash(side-hc wait *)",
       "Bash(side-hc send *)",
       "Bash(side-hc new *)",
+      "Bash(side-hc check *)",
+      "Bash(side-hc status)",
+      "Bash(side-hc shot)",
+      "Bash(side-hc shot *)",
       "Bash(side-hc --help)"
     ],
     "ask": [
