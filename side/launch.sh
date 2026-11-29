@@ -10,7 +10,10 @@ here=${0:A:h}
 dir=$HOME/.claude/herdr-side/$space
 mkdir -p "$dir/.claude"
 ln -sf "$here/settings.json" "$dir/.claude/settings.json"
-prompt=$(sed -e "s|{{SPACE}}|$space|g" -e "s|{{FOLDER}}|$folder|g" "$here/prompt.md")
+# Parameter expansion, not sed: a folder name with | & or \ stays as it is.
+prompt=$(<"$here/prompt.md")
+prompt=${prompt//'{{SPACE}}'/$space}
+prompt=${prompt//'{{FOLDER}}'/$folder}
 cd "$dir"
 # Transcripts under ~/.claude/projects are read through the Read allow rule in
 # settings.json, not --add-dir, which would also allow edits and ask on every start.
