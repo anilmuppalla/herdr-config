@@ -33,7 +33,7 @@ function sessionName(pane, titles) {
     && live !== pane.terminal
     && live !== pane.program?.name
     && !path
-    && !live.includes("@")
+    && !/^[\w.-]+@[\w.-]+(:|$)/.test(live) // a shell's "user@host: ~/dir"
     && live.toLowerCase() !== pane.program?.key;
   return telling ? live : null;
 }
