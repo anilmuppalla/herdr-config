@@ -97,6 +97,9 @@ test("R6: unnamed tabs show their agent's title, else their number", () => {
   assert.equal(tabLabel(ctx, [], []), "3");
   assert.equal(tabLabel(ctx, [{ pane: "pa", title: "  " }], []), "3");
   assert.equal(tabLabel(tab("t9", "Named"), [a], []), "Named");
+  assert.equal(tabLabel(ctx, [], [{ pane: "p1", title: "vim notes.md", cwd: "/x/repo" }]), "vim notes.md");
+  assert.equal(tabLabel(ctx, [], [{ pane: "p1", title: "", cwd: "/Users/example/Code/demo-project", branch: "main" }]), "demo-project · main");
+  assert.equal(tabLabel(ctx, [], [{ pane: "p1", title: "", cwd: "/w/proud-viola", branch: "proud-viola" }]), "proud-viola");
   const labels = listRows(data, "").filter((r) => r.kind === "ctx").map((r) => r.label);
   assert.deepEqual(labels, ["MCP browser", "Slack thread on MCP eval ground truth", "notes", "4"]);
 });

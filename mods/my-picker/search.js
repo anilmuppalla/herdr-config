@@ -11,12 +11,16 @@ export function hasAll(text, ws) {
 }
 
 /** What a tab is called: its name when someone named it, else the terminal
- *  title of the agent in its focused pane (or its first agent), else its number. */
+ *  title of the agent in its focused pane (or its first agent), else that
+ *  pane's title, else its folder (and branch), else its number. */
 export function tabLabel(ctx, mine, tabPanes) {
   if (ctx.named) return ctx.name;
-  const focus = tabPanes.find((p) => p.focused);
+  const clean = (s) => (s ?? "").replace(/^[\p{So}\s]+/u, "").trim();
+  const focus = tabPanes.find((p) => p.focused) ?? tabPanes[0];
   const a = mine.find((x) => x.pane === focus?.pane) ?? mine[0];
-  return (a?.title ?? "").replace(/^[\p{So}\s]+/u, "").trim() || ctx.name;
+  const folder = focus?.cwd ? focus.cwd.replace(/\/+$/, "").split("/").pop() || "/" : "";
+  const where = folder && focus.branch && focus.branch !== folder ? `${folder} · ${focus.branch}` : folder;
+  return clean(a?.title) || clean(focus?.title) || where || ctx.name;
 }
 
 /** 0 when every word is in the space or tab name, 1 when every word is in those
