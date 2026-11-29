@@ -51,7 +51,7 @@ function panelItems() {
     enabled.includes("changes") && { id: "changes", label: "Changes", icon: "mods/changes/changes.svg" },
     { id: "prs", label: "PRs", icon: "mods/my-prs/prs.svg" },
     { id: "sources", label: "Sources", icon: "mods/my-sources/link.svg" },
-    { id: "side", label: "Side", icon: "mods/workspace-chrome/terminal.svg" },
+    { id: "side", label: "Orchestrator", icon: "mods/my-tabs/orchestrator.svg" },
   ].filter(Boolean);
 }
 
@@ -150,7 +150,7 @@ export default class Tabs extends View {
       if (!address) {
         const r = await hc(["run", "--json", "--bg", "--no-parent", "--label", `${SIDE}=${space.id}`, "--cwd", home(),
           "--", `${appHome()}/side/launch.sh`, space.id, space.folder || home()]);
-        if (r.code !== 0) { notify({ title: "Side chat didn't start", body: r.stderr.trim(), level: "error" }); return; }
+        if (r.code !== 0) { notify({ title: "Orchestrator didn't start", body: r.stderr.trim(), level: "error" }); return; }
         address = JSON.parse(r.stdout).address;
         this.launched[space.id] = Date.now();
       }

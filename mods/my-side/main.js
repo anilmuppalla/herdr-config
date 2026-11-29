@@ -9,6 +9,6 @@ export default class Side extends View {
     const remote = spaces().find(p => p.active)?.machine;
     return div().size_full().flex().items_center().justify_center().p(16).bg(t.background)
       .text_size(12).text_color(t.muted)
-      .child(remote ? "Side chats run only for spaces on this computer for now." : "Starting the side chat…");
+      .child(remote ? "The orchestrator runs only for spaces on this computer for now." : "Starting the orchestrator…");
   }
 }
