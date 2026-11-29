@@ -49,7 +49,8 @@ export default class Tabs extends View {
   render() {
     const t = theme();
     const space = spaces().find(p => p.active);
-    const shown = space?.tabs ?? [];
+    // Settled tabs are put away: a pinned space's Home while other tabs are open.
+    const shown = (space?.tabs ?? []).filter(tab => !tab.settled);
     const active = shown.findIndex(tab => tab.active);
     const selected = shown[active]?.id;
     if (selected !== this.selected || active !== this.selectedIndex) {

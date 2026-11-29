@@ -99,8 +99,9 @@ export default class Spaces extends View {
   }
 
   // A pinned space (my-menu's Pin) always has a Home tab, so closing its last
-  // terminal tab leaves the space open. Pins of spaces gone from a machine whose
-  // layout is readable are dropped.
+  // terminal tab leaves the space open. Home stays settled (out of the tab bar)
+  // while other tabs are open. Pins of spaces gone from a machine whose layout is
+  // readable are dropped.
   anchor(now, sp, ps) {
     const pinned = shared("space.pinned") ?? [];
     if (!pinned.length) return;
@@ -108,9 +109,22 @@ export default class Spaces extends View {
     const ids = new Set(sp.map((s) => s.id));
     const kept = pinned.filter((id) => ids.has(id) || !ready(id.includes("/") ? id.split("/")[0] : null));
     if (kept.length !== pinned.length) setShared("space.pinned", kept);
-    const homes = new Set(ps.filter((p) => p.mod === HOME).map((p) => p.tab));
+    const byTab = {};
+    for (const p of ps) (byTab[p.tab] ??= []).push(p);
+    const home = (t) => byTab[t.id]?.every((p) => p.mod === HOME);
     for (const s of sp) {
-      if (!kept.includes(s.id) || s.tabs.some((t) => homes.has(t.id))) { delete this.anchoring[s.id]; continue; }
+      if (!kept.includes(s.id)) continue;
+      if (s.tabs.some((t) => byTab[t.id]?.some((p) => p.mod === HOME))) {
+        delete this.anchoring[s.id];
+        const others = s.tabs.some((t) => !home(t));
+        for (const t of s.tabs.filter(home)) {
+          const want = others && !t.active;
+          if (want === Boolean(t.settled) || now - (this.anchoring[t.id] ?? 0) < 2000) continue;
+          this.anchoring[t.id] = now;
+          run(want ? "tab.settle" : "tab.unsettle", { id: t.id });
+        }
+        continue;
+      }
       // Wait for the last one to show up before asking again.
       if (!ready(s.machine) || now - (this.anchoring[s.id] ?? 0) < 5000) continue;
       this.anchoring[s.id] = now;
