@@ -1,0 +1,24 @@
+#!/bin/zsh -l
+# Starts the side chat for one Herdr space: an always-on Claude session that keeps tabs on
+# the space's agents. Run by the my-tabs mod: launch.sh <space id> <space folder>.
+# Each space gets its own folder, so its transcript stays out of the space's own
+# ~/.claude/projects folder. The SessionStart hook herdr-session-label.py writes the
+# session id to <folder>/session, and a relaunch resumes exactly that session.
+set -eu
+space=$1 folder=${2:-$HOME}
+here=${0:A:h}
+dir=$HOME/.claude/herdr-side/$space
+mkdir -p "$dir/.claude"
+ln -sf "$here/settings.json" "$dir/.claude/settings.json"
+prompt=$(sed -e "s|{{SPACE}}|$space|g" -e "s|{{FOLDER}}|$folder|g" "$here/prompt.md")
+cd "$dir"
+# Transcripts under ~/.claude/projects are read through the Read allow rule in
+# settings.json, not --add-dir, which would also allow edits and ask on every start.
+args=(--permission-mode auto --add-dir "$folder" --append-system-prompt "$prompt")
+if [[ -f session ]]; then
+  id=$(<session)
+  if [[ $id =~ '^[0-9a-f-]+$' ]] && [[ -n $(print -l $HOME/.claude/projects/*/$id.jsonl(N)) ]]; then
+    exec claude --resume "$id" "${args[@]}"
+  fi
+fi
+exec claude "${args[@]}"

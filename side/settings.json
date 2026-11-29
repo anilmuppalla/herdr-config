@@ -1,0 +1,20 @@
+{
+  "permissions": {
+    "defaultMode": "auto",
+    "allow": [
+      "Bash(hc ls *)",
+      "Bash(hc read *)",
+      "Bash(hc get *)",
+      "Bash(hc wait *)",
+      "Read(~/.claude/projects/**)"
+    ],
+    "ask": [
+      "Bash(hc send *)",
+      "Bash(hc run *)",
+      "Bash(herdr-app do tab.new *)",
+      "Bash(hc kill *)",
+      "Bash(hc interrupt *)",
+      "Bash(hc label *)"
+    ]
+  }
+}

@@ -184,6 +184,26 @@
               "content": {
                 "mod": "my-sources"
               }
+            },
+            {
+              "id": "side",
+              "type": "stack",
+              "children": [
+                {
+                  "id": "side-waiting",
+                  "type": "block",
+                  "content": {
+                    "mod": "my-side"
+                  }
+                }
+              ],
+              "active": "side-waiting",
+              "background": "background",
+              "border": {
+                "width": 1,
+                "color": "border"
+              },
+              "radius": 10
             }
           ],
           "active": "files",

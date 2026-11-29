@@ -1,6 +1,14 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
-import { spaces, panes, run, openOverlay, theme, window, shared, layout, settings, props } from "herdr";
+import { spaces, panes, run, openOverlay, theme, window, shared, layout, settings, terminals, machines, hc, home, appHome, notify, readTextFile, props } from "herdr";
+
+// The side chat: one always-on Claude per space, labeled herdr.side=<space id> and left
+// without herdr.space/herdr.tab labels so it never shows as a tab or in the agents list.
+// It is started by ~/.config/herdr-app/side/launch.sh and shown in the panel's "side" block.
+const SIDE = "herdr.side";
+// A side chat this mod started gets this long to replace the launcher's shell with Claude.
+const SIDE_GRACE_MS = 20000;
+const SHELLS = new Set(["zsh", "bash", "sh", "fish"]);
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -23,6 +31,7 @@ function panelItems() {
     enabled.includes("changes") && { id: "changes", label: "Changes", icon: "mods/changes/changes.svg" },
     { id: "prs", label: "PRs", icon: "mods/my-prs/prs.svg" },
     { id: "sources", label: "Sources", icon: "mods/my-sources/link.svg" },
+    { id: "side", label: "Side", icon: "mods/workspace-chrome/terminal.svg" },
   ].filter(Boolean);
 }
 
@@ -49,6 +58,110 @@ export default class Tabs extends View {
     this.pressed = null;
     this.scroll = ScrollHandle.new();
     this.panels = JSON.parse(localStorage.getItem("panels") ?? "{}");
+    this.starting = new Set();
+    this.sides = {};
+    this.launched = {};
+    this.checked = {};
+    this.cleaned = Date.now();
+  }
+
+  // The side chat shown for a space, if it is still running Claude. terminals() can lag
+  // behind a launch, so a just-started one counts as usable during the grace period.
+  sideUsable(spaceId) {
+    const address = this.sides[spaceId];
+    if (!address) return false;
+    if (Date.now() - (this.launched[spaceId] ?? 0) < SIDE_GRACE_MS) return true;
+    const term = terminals().find(x => x.address === address);
+    return term?.state === "live" && !term.program?.shell;
+  }
+
+  // The "side" stack holds "side-waiting" (the my-side placeholder) and one terminal block
+  // per space, "side-<space id>". Switching spaces only selects a child, which changes
+  // nothing else. A space's first side chat (or a replacement) adds its child with
+  // layout.set, once. The tree comes from the layout's own file (layout() is the drawn
+  // tree and misplaces blocks when set back). layout.set drops what is shown and hidden,
+  // so the drawn state is copied into the tree first. Writes run one at a time.
+  setSideChild(spaceId, address) {
+    const id = `side-${spaceId}`;
+    this.writing = (this.writing ?? Promise.resolve()).then(async () => {
+      const name = shared("layout");
+      const text = name && await readTextFile(`${appHome()}/layouts/${name}.json`);
+      const tree = text && JSON.parse(text), stack = tree && find(tree, "side");
+      if (!stack) return;
+      const live = new Set(spaces().map(s => `side-${s.id}`));
+      const children = stack.children.filter(c => c.id === "side-waiting" || (live.has(c.id) && c.id !== id));
+      children.push({ id, type: "block", content: { terminal: address } });
+      if (JSON.stringify(children) === JSON.stringify(stack.children)) return;
+      stack.children = children;
+      const drawn = {};
+      const collect = n => { if (n?.id) drawn[n.id] = n; (n?.children ?? []).forEach(collect); };
+      collect(layout());
+      const carry = n => {
+        const d = drawn[n.id];
+        if (d) { n.hidden = Boolean(d.hidden); if (d.active) n.active = d.active; }
+        (n.children ?? []).forEach(carry);
+      };
+      carry(tree);
+      if (spaces().find(p => p.active)?.id === spaceId) stack.active = id;
+      run("layout.set", { layout: tree });
+    }).catch(() => {});
+    return this.writing;
+  }
+
+  selectSide(id) {
+    if (find(layout(), "side")?.active !== id) run("layout.select", { stack: "side", child: id });
+  }
+
+  // One check at a time per space, at most every few seconds. The core is asked directly
+  // which side chats the space has, so a lagging terminals() never causes a second one.
+  // A slow start never takes over another space's panel.
+  async ensureSide(space) {
+    if (this.starting.has(space.id) || Date.now() - (this.checked[space.id] ?? 0) < 5000) return;
+    this.starting.add(space.id);
+    this.checked[space.id] = Date.now();
+    try {
+      const listed = await hc(["ls", "--label", `${SIDE}=${space.id}`, "--json"]);
+      const live = (JSON.parse(listed.stdout || "{}").terminals ?? []).filter(x => x.state === "live");
+      // A lost terminal comes back as a plain shell; anything else is the launcher or Claude.
+      const keep = live.find(x => !SHELLS.has(x.agent));
+      for (const x of live) if (x !== keep) await hc(["kill", x.address]);
+      let address = keep?.address;
+      if (!address) {
+        const r = await hc(["run", "--json", "--bg", "--no-parent", "--label", `${SIDE}=${space.id}`, "--cwd", home(),
+          "--", `${appHome()}/side/launch.sh`, space.id, space.folder || home()]);
+        if (r.code !== 0) { notify({ title: "Side chat didn't start", body: r.stderr.trim(), level: "error" }); return; }
+        address = JSON.parse(r.stdout).address;
+        this.launched[space.id] = Date.now();
+      }
+      this.sides[space.id] = address;
+      await this.setSideChild(space.id, address);
+      if (spaces().find(p => p.active)?.id === space.id) this.selectSide(`side-${space.id}`);
+    } finally {
+      this.starting.delete(space.id);
+    }
+  }
+
+  // End side chats whose space is gone. Only once this computer's layout has loaded.
+  cleanupSides() {
+    if (Date.now() - this.cleaned < 60000) return;
+    this.cleaned = Date.now();
+    if (!machines().some(m => m.name === null && m.layout === "ready")) return;
+    const ids = new Set(spaces().map(s => s.id));
+    if (!ids.size) return;
+    for (const x of terminals()) {
+      const owner = x.labels?.[SIDE];
+      if (x.state === "live" && owner && !ids.has(owner)) hc(["kill", x.address]);
+    }
+  }
+
+  syncSide(space, panel, body) {
+    this.cleanupSides();
+    if (!space || !panel || !body || body.hidden || body.active !== "side") return;
+    const id = `side-${space.id}`;
+    const has = find(layout(), "side")?.children?.some(c => c.id === id);
+    if (!space.machine && has && this.sideUsable(space.id)) return this.selectSide(id);
+    this.selectSide("side-waiting");
+    if (!space.machine) this.ensureSide(space);
   }
 
   // The side panel is remembered per space: switching shows that space's choice
@@ -157,6 +270,7 @@ export default class Tabs extends View {
       : 10;
     const panel = find(root, "panel"), body = find(root, "panel-body");
     this.syncPanel(space, panel, body, panelItems().map(p => p.id));
+    this.syncSide(space, panel, body);
     return h_flex().size_full().min_w(0).px(10).pl(lightsPadding).gap(3).items_center().bg(t.chrome).border_b(1).border_color(t.border)
       .on_mouse_up("left", () => { this.pressed = null; })
       .child(h_flex().id("tab-scroll").flex_1().min_w(0).h_full().items_center().gap(3).overflow_x_scrollbar().track_scroll(this.scroll)
