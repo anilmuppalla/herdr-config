@@ -98,7 +98,7 @@ export default class Tabs extends View {
       collect(layout());
       const carry = n => {
         const d = drawn[n.id];
-        if (d) { n.hidden = Boolean(d.hidden); if (d.active) n.active = d.active; }
+        if (d) { n.hidden = Boolean(d.hidden); if (d.active) n.active = d.active; if (d.size) n.size = d.size; }
         (n.children ?? []).forEach(carry);
       };
       carry(tree);
