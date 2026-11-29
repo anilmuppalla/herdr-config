@@ -78,6 +78,7 @@ export default class Spaces extends View {
     for (const state of Object.values(this.reconnecting)) state.busy = false;
     this.folded = new Set(JSON.parse(localStorage.getItem("machines.folded") ?? "[]"));
     this.anchoring = {}; // pinned space -> when its Home tab was asked for
+    this.leaving = {}; // selected Home tab -> when it was first seen selected, when we last moved off it
     this.artifacts = {}; // space -> [{ url, name }], oldest first
     this.loadArtifacts(cx);
     cx.timer.every(5000, cx => this.loadArtifacts(cx));
@@ -118,6 +119,19 @@ export default class Spaces extends View {
         delete this.anchoring[s.id];
         const others = s.tabs.some((t) => !home(t));
         for (const t of s.tabs.filter(home)) {
+          // Herdr can select Home when the selected tab closes. my-tabs moves to the closed
+          // tab's left neighbour first; if Home is still selected after that, go to the
+          // nearest other tab, and the settle below hides Home once it isn't selected.
+          if (others && t.active && s.active) {
+            const l = (this.leaving[t.id] ??= { since: now, asked: 0 });
+            if (now - l.since < 500 || now - l.asked < 2000) continue;
+            l.asked = now;
+            const i = s.tabs.indexOf(t);
+            const near = [...s.tabs.slice(0, i).reverse(), ...s.tabs.slice(i + 1)].find((x) => !home(x));
+            run("tab.select", { id: near.id });
+            continue;
+          }
+          delete this.leaving[t.id];
           const want = others && !t.active;
           if (want === Boolean(t.settled) || now - (this.anchoring[t.id] ?? 0) < 2000) continue;
           this.anchoring[t.id] = now;
