@@ -1,6 +1,6 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
-import { spaces, panes, run, openOverlay, theme, window, shared, layout, settings, terminals, machines, hc, home, appHome, notify, readTextFile, props } from "herdr";
+import { spaces, panes, run, openOverlay, theme, window, shared, setShared, layout, settings, terminals, machines, hc, home, appHome, notify, readTextFile, props } from "herdr";
 
 // The side chat: one always-on Claude per space, labeled herdr.side=<space id> and left
 // without herdr.space/herdr.tab labels so it never shows as a tab or in the agents list.
@@ -40,7 +40,8 @@ function sessionName(pane, titles) {
 
 // The right sidebar ("panel") holds "panel-head", a copy of this mod with part
 // "panel-head" that draws the panel buttons, above the "panel-body" stack. Closed, the
-// body hides and the sidebar folds to a rail of the same buttons as icons.
+// body hides and the sidebar folds to a rail of the same buttons as icons. The open width
+// is shared state: the tab bar and panel-head copies each have their own localStorage.
 const RAIL_PX = 44;
 
 function panelItems() {
@@ -58,7 +59,7 @@ function openPanel(child) {
   run("layout.select", { stack: "panel-body", child });
   if (!find(layout(), "panel-body")?.hidden) return;
   run("layout.show", { id: "panel-body" });
-  run("layout.resize", { id: "panel", px: Number(localStorage.getItem("panel.width")) || 368 });
+  run("layout.resize", { id: "panel", px: Number(shared("panel.width")) || 368 });
   run("layout.resize", { id: "panel-head", px: 30 });
 }
 
@@ -66,7 +67,7 @@ function closePanel() {
   const root = layout();
   if (find(root, "panel-body")?.hidden) return;
   const px = find(root, "panel")?.size?.px;
-  if (px > RAIL_PX * 2) localStorage.setItem("panel.width", String(px));
+  if (px > RAIL_PX * 2) setShared("panel.width", px);
   run("layout.hide", { id: "panel-body" });
   run("layout.resize", { id: "panel", px: RAIL_PX });
   run("layout.resize", { id: "panel-head", weight: 1 });
