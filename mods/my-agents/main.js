@@ -2,7 +2,8 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout } from "herdr";
+import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, notify } from "herdr";
+import { agentKind, conversationId } from "./conversation.js";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -91,6 +92,15 @@ function icon(p, size, color) {
 export default class Agents extends View {
   init(_props, cx) {
     if (props()?.sortMenu) return;
+    const target = props()?.agentMenu;
+    if (target) {
+      this.convo = target.kind ? undefined : null;
+      if (target.kind) cx.spawn(async (cx) => {
+        this.convo = await conversationId(target);
+        cx.notify();
+      });
+      return;
+    }
     this.folded = new Set();
     // Each agent's last state and when it changed (ms), kept across restarts.
     this.changed = JSON.parse(localStorage.getItem("changed") ?? "{}");
@@ -172,6 +182,43 @@ export default class Agents extends View {
         .when(s.id === on, (el) => el.child(svg("mods/workspace-chrome/check.svg").size(14).flex_none().text_color(t.foreground)))));
   }
 
+  // a: an agent or a sub-agent terminal. Sessions are looked up on this machine only.
+  openAgentMenu(a) {
+    const kind = a.address.includes("/") ? null : agentKind(a);
+    openOverlay({ mod: "my-agents", kind: "popup", at: "pointer", width: 280, height: 90, props: { agentMenu: { address: a.address, kind } } });
+  }
+
+  rightClick(a) {
+    return (_e, cx) => {
+      cx.stop_propagation();
+      this.openAgentMenu(a);
+    };
+  }
+
+  agentMenu(t) {
+    const id = this.convo;
+    const kind = props().agentMenu.kind;
+    const note = !kind ? "Only for Claude and Codex on this machine" : id === undefined ? "Looking\u2026" : id ?? "Couldn't find it";
+    return v_flex()
+      .w_full()
+      .p(5)
+      .bg(t.popover)
+      .text_size(12.8)
+      .child(v_flex()
+        .id("copy-convo")
+        .px(8)
+        .py(6)
+        .gap(2)
+        .rounded(7)
+        .when(Boolean(id), (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => {
+          cx.write_to_clipboard(id);
+          notify({ title: "Copied conversation ID", body: id, level: "info" });
+          closeOverlay(props().overlay);
+        }))
+        .child(div().text_color(id ? t.foreground : t.dim).child("Copy conversation ID"))
+        .child(div().truncate().text_size(11).text_color(t.dim).child(note)));
+  }
+
   peek(addr) {
     run("terminal.peek", { terminal: addr });
   }
@@ -206,6 +253,7 @@ export default class Agents extends View {
       .when(on, (el) => el.bg(t.raised))
       .hover((s) => s.bg(t.hover))
       .on_click(() => (this.listed.has(k.address) ? run("pane.focus", { terminal: k.address }) : this.peek(k.address)))
+      .on_mouse_down("right", this.rightClick(k))
       .children(s.lines.map(l => div().self_start().mt(-4).w(9).h(17).mr(4).flex_none()
         .when(Boolean(l), el => el.border_l(1.5).border_color(t.input))
         .when(l === "└" || l === "├", el => el.border_b(1.5).rounded_bl(6))))
@@ -228,6 +276,7 @@ export default class Agents extends View {
   render(cx) {
     const t = theme();
     if (props()?.sortMenu) return this.sortMenu(t);
+    if (props()?.agentMenu) return this.agentMenu(t);
     const collapsed = narrow();
     const sort = sortOf();
     let list = agents();
@@ -328,6 +377,7 @@ export default class Agents extends View {
           .gap(4)
           .hover((s) => s.bg(t.hover))
           .on_click(() => run("pane.focus", { pane: a.pane }))
+          .on_mouse_down("right", this.rightClick(a))
           .child(div().flex_1().min_w(0).whitespace_nowrap().text_right().text_color(t.muted).child(String(i + 1)))
           .child(h_flex().w(14).flex_none().items_center().justify_center().child(this.status(t, a, true)));
       }
@@ -374,6 +424,7 @@ export default class Agents extends View {
           cx.notify();
         })
         .on_click(() => run("pane.focus", { pane: a.pane }))
+        .on_mouse_down("right", this.rightClick(a))
         .when(Boolean(pic), el => el.child(div().id(`agent-fold-${a.address}`)
           .when(subs.length > 0, el => el.on_click((_e, cx) => {
             cx.stop_propagation();
