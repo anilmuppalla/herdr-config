@@ -5,7 +5,7 @@
 // conversation is cleared.
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar } from "gpui-base";
-import { spaces, agents, exec, theme, appHome, home, readTextFile } from "herdr";
+import { spaces, agents, exec, theme, appHome, home, readTextFile, layout, window } from "herdr";
 
 const SCAN = `${appHome()}/mods/my-sources/scan.py`;
 const PUBLISHED_DIR = `${home()}/.cache/herdr-claude/spaces`;
@@ -45,6 +45,19 @@ function label(url) {
     return (!id && words(last)) || host(url);
   } catch { return url; }
 }
+// The copy stays alive, timers and all, while the right panel is closed or shows another
+// tab, so conversations are scanned only while Sources is on screen.
+function find(node, id) {
+  if (node?.id === id) return node;
+  for (const child of node?.children ?? []) { const found = find(child, id); if (found) return found; }
+  return null;
+}
+function onScreen() {
+  if (window()?.visible === false) return false;
+  const body = find(layout(), "panel-body");
+  return !body || (!body.hidden && body.active === "sources");
+}
+
 // An agent reads as its tab's name, or its own title when the tab only has a number.
 const agentName = (a) => (!/^\d+$/.test(a.tab_name ?? "") && a.tab_name) || a.title || a.address;
 
@@ -84,6 +97,7 @@ export default class Sources extends View {
 
   refresh(cx) {
     const space = spaces().find((s) => s.active);
+    if (!onScreen()) { this.visible = false; return; } // scan again as soon as it shows
     if (!space || this.scanning) return;
     this.scanned = space.id;
     const list = agents().filter((a) => a.space === space.id && a.app === "claude-code" && !a.address.includes("/"));
@@ -133,7 +147,9 @@ export default class Sources extends View {
 
   render(cx) {
     const t = theme(), space = spaces().find((s) => s.active);
-    if (space && space.id !== this.scanned) this.refresh(cx);
+    const visible = onScreen();
+    if (space && visible && (space.id !== this.scanned || !this.visible)) this.refresh(cx);
+    this.visible = visible;
     const nameOf = new Map(Object.values(this.published).flat().map((a) => [a.url, a.name]));
     // Newest first: both lists are stored in the order the sources appeared.
     const published = (this.published[space?.id] ?? []).map((a) => [a.url, a]).reverse();
@@ -153,7 +169,8 @@ export default class Sources extends View {
         .child(v_flex().id("sources-list").absolute().inset_0().overflow_y_scroll().p(6)
           .children([...this.section("Published", published, t, false), ...this.section("Linked", linked, t, true)])
           .when(!count, (el) => el.child(div().p(8).text_color(t.dim)
-            .child(this.scanning ? "Reading conversations…" : "No artifacts or links in this space yet"))))
+            .child(space?.machine ? "Sources lists spaces on this computer only"
+              : this.scanning ? "Reading conversations…" : "No artifacts or links in this space yet"))))
         .child(Scrollbar.vertical("sources-list").absolute().inset_0()));
   }
 }
