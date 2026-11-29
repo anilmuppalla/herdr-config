@@ -118,46 +118,6 @@
                   "lone": true
                 }
               }
-            },
-            {
-              "id": "panel",
-              "type": "column",
-              "children": [
-                {
-                  "id": "panel-body",
-                  "type": "stack",
-                  "children": [
-                    {
-                      "id": "files",
-                      "type": "block",
-                      "content": {
-                        "mod": "my-files"
-                      }
-                    },
-                    {
-                      "id": "changes",
-                      "type": "block",
-                      "content": {
-                        "mod": "my-changes"
-                      }
-                    },
-                    {
-                      "id": "prs",
-                      "type": "block",
-                      "content": {
-                        "mod": "my-prs"
-                      }
-                    }
-                  ],
-                  "active": "files"
-                }
-              ],
-              "size": {
-                "px": 368
-              },
-              "min": 280,
-              "max": 900,
-              "hidden": true
             }
           ],
           "padding": 8,
@@ -175,6 +135,62 @@
         }
       ],
       "resizable": false
+    },
+    {
+      "id": "panel",
+      "type": "column",
+      "children": [
+        {
+          "id": "panel-head",
+          "type": "block",
+          "content": {
+            "mod": "my-tabs",
+            "props": {
+              "part": "panel-head"
+            }
+          },
+          "size": {
+            "weight": 1
+          }
+        },
+        {
+          "id": "panel-body",
+          "type": "stack",
+          "children": [
+            {
+              "id": "files",
+              "type": "block",
+              "content": {
+                "mod": "my-files"
+              }
+            },
+            {
+              "id": "changes",
+              "type": "block",
+              "content": {
+                "mod": "my-changes"
+              }
+            },
+            {
+              "id": "prs",
+              "type": "block",
+              "content": {
+                "mod": "my-prs"
+              }
+            }
+          ],
+          "active": "files",
+          "hidden": true
+        }
+      ],
+      "size": {
+        "px": 44
+      },
+      "min": 44,
+      "max": 900,
+      "background": "chrome",
+      "padding": 8,
+      "gap": 8
     }
   ],
   "background": "canvas",
