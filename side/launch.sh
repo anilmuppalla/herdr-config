@@ -15,8 +15,9 @@ prompt=$(<"$here/prompt.md")
 prompt=${prompt//'{{SPACE}}'/$space}
 prompt=${prompt//'{{FOLDER}}'/$folder}
 cd "$dir"
-# Transcripts under ~/.claude/projects are read through the Read allow rule in
-# settings.json, not --add-dir, which would also allow edits and ask on every start.
+# side-hc is its only way to other terminals; settings.json blocks hc, herdr-app, reading
+# ~/.claude/projects and editing files. --add-dir lets it read the space's folder.
+export PATH="$here:$PATH"
 args=(--permission-mode auto --add-dir "$folder" --append-system-prompt "$prompt")
 if [[ -f session ]]; then
   id=$(<session)

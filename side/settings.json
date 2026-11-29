@@ -2,19 +2,27 @@
   "permissions": {
     "defaultMode": "auto",
     "allow": [
-      "Bash(hc ls *)",
-      "Bash(hc read *)",
-      "Bash(hc get *)",
-      "Bash(hc wait *)",
-      "Read(~/.claude/projects/**)"
+      "Bash(side-hc ls)",
+      "Bash(side-hc get *)",
+      "Bash(side-hc read *)",
+      "Bash(side-hc wait *)",
+      "Bash(side-hc send *)",
+      "Bash(side-hc new *)",
+      "Bash(side-hc --help)"
     ],
     "ask": [
-      "Bash(hc send *)",
-      "Bash(hc run *)",
-      "Bash(herdr-app do tab.new *)",
-      "Bash(hc kill *)",
-      "Bash(hc interrupt *)",
-      "Bash(hc label *)"
+      "Bash(side-hc interrupt *)",
+      "Bash(side-hc kill *)"
+    ],
+    "deny": [
+      "Bash(hc)",
+      "Bash(hc *)",
+      "Bash(herdr-app)",
+      "Bash(herdr-app *)",
+      "Read(~/.claude/projects/**)",
+      "Edit",
+      "Write",
+      "NotebookEdit"
     ]
   }
 }

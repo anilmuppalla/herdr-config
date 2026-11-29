@@ -19,6 +19,7 @@
 !/side/launch.sh
 !/side/prompt.md
 !/side/settings.json
+!/side/side-hc
 # Written by Herdr on every start, or local junk
 gpui-kit.d.ts
 jsconfig.json
