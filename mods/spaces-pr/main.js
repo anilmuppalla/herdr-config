@@ -26,7 +26,7 @@ function place(s, ps) {
   return ps.find((p) => tabs.has(p.tab) && p.cwd)?.cwd || s.folder;
 }
 // Two lines (name, then repo · branch · PR) when git has something to say.
-const rowHeight = ({ tree, two }) => (tree ? 28 : two ? 44 : 30);
+const rowHeight = ({ tree, two }) => (tree ? 28 : two ? 50 : 30);
 // A merged PR means this worktree is finished: start a new one instead.
 const merged = (g) => g?.pr?.state === "MERGED";
 const RAIL_CELL = 32;
@@ -439,10 +439,12 @@ export default class Spaces extends View {
   }
 
   // The line under the name: "spike #12 \u21912 \u21931". The branch always shows, except
-  // master/main: nearly every space is on one. Null when there's nothing to say.
+  // master/main with nothing ahead or behind: nearly every space is on one. Null when
+  // there's nothing to say.
   gitLine(g, t) {
     const raw = g.branch ?? "detached";
-    const where = raw === "master" || raw === "main" ? "" : raw;
+    const moved = g.ahead > 0 || g.behind > 0;
+    const where = (raw === "master" || raw === "main") && !moved ? "" : raw;
     if (!where && !g.pr && !(g.ahead > 0) && !(g.behind > 0)) return null;
     return h_flex()
       .flex_1()
