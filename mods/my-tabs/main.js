@@ -141,6 +141,7 @@ export default class Tabs extends View {
     this.checked[space.id] = Date.now();
     try {
       const listed = await hc(["ls", "--label", `${SIDE}=${space.id}`, "--json"]);
+      if (listed.code !== 0) return; // a failed listing is not an empty one
       const live = (JSON.parse(listed.stdout || "{}").terminals ?? []).filter(x => x.state === "live");
       // A lost terminal comes back as a plain shell; anything else is the launcher or Claude.
       const keep = live.find(x => !SHELLS.has(x.agent));
