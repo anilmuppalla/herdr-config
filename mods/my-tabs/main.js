@@ -19,6 +19,25 @@ function find(node, id) {
   return null;
 }
 
+// An unnamed tab (or one named after its program) shows its session name: the title
+// the Claude hook keeps fresh (claude.title label), else the terminal's own title when
+// it says more than the program name or a folder. Works for agents that don't report
+// OSC 7501 status (such as cursor-agent) as well as Claude and Codex.
+function sessionName(pane, titles) {
+  if (!pane?.terminal || pane.program?.shell) return null;
+  const fresh = titles.get(pane.terminal);
+  if (fresh) return fresh;
+  const raw = pane.title ?? "", live = raw.replace(/^[^\p{L}\p{N}]+/u, "").trim();
+  const path = /^[~/]|^[A-Za-z]:\\/.test(raw.replace(/^[^\p{L}\p{N}~/]+/u, ""));
+  const telling = live
+    && live !== pane.terminal
+    && live !== pane.program?.name
+    && !path
+    && !live.includes("@")
+    && live.toLowerCase() !== pane.program?.key;
+  return telling ? live : null;
+}
+
 // The right sidebar ("panel") holds "panel-head", a copy of this mod with part
 // "panel-head" that draws the panel buttons, above the "panel-body" stack. Closed, the
 // body hides and the sidebar folds to a rail of the same buttons as icons.
@@ -241,9 +260,14 @@ export default class Tabs extends View {
     const stop = (_e, cx) => cx.stop_propagation();
     const button = (id, label, action) => div().id(id).size(26).flex_none().flex().items_center().justify_center().rounded(6).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
       .on_mouse_down("left", stop).on_click(action).child(label);
+    const allPanes = panes(), titles = new Map(terminals().map(x => [x.address, x.labels?.["claude.title"]]));
     const item = (c, i) => {
-      const program = panes().find(p => p.tab === c.id && p.program?.agent)?.program ?? panes().find(p => p.tab === c.id)?.program;
-      const name = /^tb\d+$/.test(c.name) ? program?.name ?? "Terminal" : c.name;
+      const lead = allPanes.find(p => p.tab === c.id && p.program?.agent)
+        ?? allPanes.find(p => p.tab === c.id && p.terminal && !p.program?.shell)
+        ?? allPanes.find(p => p.tab === c.id);
+      const program = lead?.program;
+      const autoNamed = !c.named || c.name === program?.name || c.name === "Cursor";
+      const name = autoNamed ? sessionName(lead, titles) ?? c.name : c.name;
       return h_flex().id(`tab-${c.id}`).h(29).px(10).gap(7).rounded(7).items_center().flex_none().text_size(12.8)
         // A rename or status dot on this or an earlier tab can push the active one out.
         .when(i <= active, el => el.on_size_change((_size, cx) => { this.scroll.scroll_to_item(active); cx.notify(); }))
