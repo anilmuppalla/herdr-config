@@ -303,6 +303,12 @@ export default class Agents extends View {
     // Last updated ignores pins, so agent.next follows update order only.
     const pinned = byRecent ? [] : list.filter((a) => a.pinned);
     const rest = byRecent ? list : list.filter((a) => !a.pinned);
+    // Grouped: spaces keep their order; inside each, the latest update first.
+    if (sort.id === "grouped") {
+      const at = new Map();
+      for (const a of rest) if (!at.has(a.space)) at.set(a.space, at.size);
+      rest.sort((x, y) => at.get(x.space) - at.get(y.space) || this.since(y) - this.since(x) || y.seq - x.seq);
+    }
     list = [...pinned, ...rest];
     setAgentOrder(list.map((a) => a.address));
 
