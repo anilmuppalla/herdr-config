@@ -67,8 +67,9 @@ test("R3: Codex transcript is the newest whose first line has the terminal's fol
 test("R3: every word must be in the conversation; snippets show the match", async () => {
   const { put, io } = sampleHome();
   put(".claude/sessions/111.json", JSON.stringify({ sessionId: "s1", cwd: "/w/one" }));
-  put(`.claude/projects/${projectDir("/w/one")}/s1.jsonl`, '{"text":"We looked at the MCP\\nBrowser tool and its ground truth."}\n');
-  put(".codex/sessions/2026/11/20/rollout-a.jsonl", JSON.stringify({ payload: { cwd: "/w/two" } }) + '\n{"text":"browser only"}\n');
+  put(`.claude/projects/${projectDir("/w/one")}/s1.jsonl`, '{"type":"user","userType":"external","message":{"content":"We looked at the MCP\\nBrowser tool and its ground truth."}}\n' +
+    '{"type":"user","userType":"external","isMeta":true,"message":{"content":"zebra"}}\n');
+  put(".codex/sessions/2026/11/20/rollout-a.jsonl", JSON.stringify({ payload: { cwd: "/w/two" } }) + '\n{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"text":"browser only"}]}}\n');
   const targets = [
     { tab: "t1", address: "a1", kind: "claude", cwd: "/w/one" },
     { tab: "t2", address: "a2", kind: "codex", cwd: "/w/two" },

@@ -2,10 +2,8 @@
 // this machine. Herdr's calls come in as `io` ({ exec, hc, readTextFile, home }),
 // so tests can run this on sample files in a temporary folder.
 
-import { hasAll, listRows } from "./search.js";
+import { listRows } from "./search.js";
 
-/** How much of each transcript's end is searched (exec output stops at 8 MiB). */
-export const TAIL_BYTES = 4 << 20;
 /** Only Codex transcripts modified in this many days are looked through. */
 export const CODEX_DAYS = 7;
 /** About how many characters a snippet shows after the match. */
@@ -79,20 +77,36 @@ export function snippet(text, ws) {
   return `${i > 20 ? "…" : ""}${s.replace(/\s+/g, " ").trim()}…`;
 }
 
+// Prints a snippet around the first word when the user and assistant messages
+// in transcript $1 contain every word in $2 (lowercase, space-separated). Claude
+// lines carry "userType"; Codex messages are "response_item"s. Tool output,
+// injected instructions, reminders and base64 data (images, thinking
+// signatures, encrypted reasoning) are skipped.
+const MATCH = `LC_ALL=C grep -E '"userType":|"type":"response_item"' -- "$1" |
+LC_ALL=C grep -E '"type":"(user|assistant)"|"role":"(user|assistant)"' |
+LC_ALL=C grep -v -E '"toolUseResult"|"isMeta":true|# AGENTS\\.md instructions|<environment_context>|<system-reminder>' |
+LC_ALL=C awk -v ws="$2" 'BEGIN { n = split(ws, W, " ") }
+{ gsub(/"(data|signature|encrypted_content)":"[^"]*"/, ""); l = tolower($0); for (i = 1; i <= n; i++) if (!(i in F) && (p = index(l, W[i]))) { F[i] = 1; if (i == 1) S = substr($0, p > 20 ? p - 20 : 1, ${SNIPPET_CHARS} + 20) }
+  c = 0; for (i in F) c++; if (c == n) { print S; exit } }'`;
+
 /** Tabs whose terminal's conversation has every word: Map tab id → snippet.
- *  `cache` keeps transcript paths and text for one picker. */
+ *  grep and awk read the transcripts, so only one short line per match
+ *  reaches Herdr. `cache` keeps transcript paths for one picker. */
 export async function searchConversations(io, targets, ws, cache = {}) {
   cache.paths ??= new Map();
-  cache.texts ??= new Map();
-  const hits = new Map();
+  const tabsOf = new Map();
   await Promise.all(
     targets.map(async (t) => {
       if (!cache.paths.has(t.address)) cache.paths.set(t.address, findTranscript(io, t, cache));
       const path = await cache.paths.get(t.address);
-      if (!path) return;
-      if (!cache.texts.has(path)) cache.texts.set(path, out(io, "tail", ["-c", String(TAIL_BYTES), path]));
-      const text = await cache.texts.get(path);
-      if (!hits.has(t.tab) && hasAll(text, ws)) hits.set(t.tab, snippet(text, ws));
+      if (path) tabsOf.set(path, [...(tabsOf.get(path) ?? []), t.tab]);
+    }),
+  );
+  const hits = new Map();
+  await Promise.all(
+    [...tabsOf].map(async ([f, tabs]) => {
+      const line = (await out(io, "sh", ["-c", MATCH, "sh", f, ws.join(" ")])).split("\n")[0];
+      if (line) for (const tab of tabs) if (!hits.has(tab)) hits.set(tab, snippet(line, ws));
     }),
   );
   return hits;
