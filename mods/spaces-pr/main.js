@@ -3,9 +3,9 @@
 // its first terminal is in now, only where unusual: branch, ahead/behind. Agent state lives in the agents list, not here. Click to
 // switch, right-click for its menu, drag to reorder.
 
-import { View, div, svg, image } from "gpui-kit";
+import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { spaces, machines, panes, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout, readTextFile, home } from "herdr";
+import { spaces, machines, panes, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout } from "herdr";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -37,11 +37,8 @@ const base = (path) => path.replace(/\/+$/, "").split("/").pop();
 // for this often, in repos the list shows, while the window is in front.
 const FALLBACK = 60000;
 const PR_TTL = 300000; // how long a branch's PR lookup (gh) is reused
-// Claude artifacts per space, written by ~/.claude/hooks/herdr-metadata.py on each publish.
-const ARTIFACTS_DIR = `${home()}/.cache/herdr-claude/spaces`;
 const CURSOR = "/Applications/Cursor.app/Contents/Resources/app/bin/cursor";
 const HOME = "my-space-home"; // a pinned space's Home tab
-const ARTIFACTS_SHOWN = 5; // the latest few under each space
 
 // What a stored color name looks like on an avatar (the same in every mod
 // that draws space avatars): one strong color per hue, light and dark alike.
@@ -79,9 +76,6 @@ export default class Spaces extends View {
     this.folded = new Set(JSON.parse(localStorage.getItem("machines.folded") ?? "[]"));
     this.anchoring = {}; // pinned space -> when its Home tab was asked for
     this.leaving = {}; // selected Home tab -> when it was first seen selected, when we last moved off it
-    this.artifacts = {}; // space -> [{ url, name }], oldest first
-    this.loadArtifacts(cx);
-    cx.timer.every(5000, cx => this.loadArtifacts(cx));
     this.refreshMachines(cx);
     cx.timer.every(15000, cx => this.refreshMachines(cx));
     // Refresh only when the refs could have changed (see `due`).
@@ -330,32 +324,6 @@ export default class Spaces extends View {
     });
   }
 
-  loadArtifacts(cx) {
-    cx.spawn(async (cx) => {
-      const next = {};
-      for (const s of spaces().filter((s) => !s.machine)) {
-        try {
-          const text = await readTextFile(`${ARTIFACTS_DIR}/${s.id}.json`);
-          if (text) next[s.id] = JSON.parse(text);
-        } catch {} // a half-written or unreadable file: show none until the next look
-      }
-      if (JSON.stringify(next) === JSON.stringify(this.artifacts)) return;
-      this.artifacts = next;
-      cx.notify();
-    });
-  }
-
-  // One line per artifact under the space's row; clicking opens it in the browser.
-  artifactLines(w, t) {
-    const list = (this.artifacts[w.id] ?? []).slice(-ARTIFACTS_SHOWN).reverse();
-    return list.map((a) => h_flex().id(`artifact-${w.id}-${a.url}`).h(20).flex_none().pl(35).pr(8).gap(5).items_center()
-      .rounded(6).text_size(11.5).text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.accent))
-      .tooltip(a.url)
-      .on_click((_e, cx) => { cx.stop_propagation(); exec("open", [a.url]).catch(() => {}); })
-      .child(image("mods/spaces-pr/claude-artifact.svg").size(12).flex_none())
-      .child(div().min_w(0).truncate().child(a.name)));
-  }
-
   menu(w) {
     // A popup is as tall as its items; height is only the most.
     openOverlay({ mod: "my-menu", kind: "popup", width: 200, height: 260, props: { tab: "space", target: { id: w.id } } });
@@ -503,7 +471,7 @@ export default class Spaces extends View {
     const fill = color.startsWith("#") ? color : (MARK[color] ?? t[color]);
     const done = merged(g);
     const line = g ? this.gitLine(g, t) : null;
-    return v_flex().flex_none().child(v_flex()
+    return v_flex()
       .relative()
       .id(`space-${w.id}`)
       .px(8)
@@ -560,8 +528,7 @@ export default class Spaces extends View {
           .child(div().flex_1().min_w(0).truncate().text_color(done ? t.dim : t.foreground).child(w.name))
           .when((shared("space.pinned") ?? []).includes(w.id), el => el.child(svg("mods/workspace-chrome/pin.svg").size(11).flex_none().text_color(t.dim))),
       )
-      .when(Boolean(line), (el) => el.child(h_flex().mt(2).pl(tree ? 44 : 27).min_w(0).child(line))))
-      .children(this.artifactLines(w, t));
+      .when(Boolean(line), (el) => el.child(h_flex().mt(2).pl(tree ? 44 : 27).min_w(0).child(line)));
   }
 
   compact({ w, i, g }, t) {

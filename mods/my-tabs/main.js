@@ -22,6 +22,7 @@ function panelItems() {
     enabled.includes("files") && { id: "files", label: "Files", icon: "mods/files/file.svg" },
     enabled.includes("changes") && { id: "changes", label: "Changes", icon: "mods/changes/changes.svg" },
     { id: "prs", label: "PRs", icon: "mods/my-prs/prs.svg" },
+    { id: "sources", label: "Sources", icon: "mods/my-sources/link.svg" },
   ].filter(Boolean);
 }
 

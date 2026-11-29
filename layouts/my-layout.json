@@ -177,6 +177,13 @@
               "content": {
                 "mod": "my-prs"
               }
+            },
+            {
+              "id": "sources",
+              "type": "block",
+              "content": {
+                "mod": "my-sources"
+              }
             }
           ],
           "active": "files",
