@@ -10,7 +10,7 @@ resolved first and must carry `herdr.space=<that space>`.
   side-hc get <t>                one terminal: status, labels, foreground program
   side-hc read <t> [--lines N]   its screen and history
   side-hc wait <t>               until it stops working
-  side-hc send <t> <text>        type a message when it is idle (never --force)
+  side-hc send <t> <text>        type a message when it is idle or done (never --force)
   side-hc interrupt <t>          press its stop key
   side-hc kill <t>               end it
   side-hc new <name> [--folder <path>] [task]
@@ -146,7 +146,10 @@ def main(argv: list[str]) -> None:
     elif command in ("wait", "interrupt", "kill") and not extra:
         run(command, "--", address)
     elif command == "send" and len(extra) == 1:
-        run("send", "--if", "idle", "--wait", "--", address, extra[0])
+        status = (t.get("status") or {}).get("state")  # hc send --if takes only idle or working
+        if status not in ("idle", "done"):
+            fail(f"{address} is {status}, not idle or done")
+        run("send", "--wait", "--", address, extra[0])
     else:
         fail(f"unknown command or arguments: {' '.join(argv)} (see side-hc --help)")
 
