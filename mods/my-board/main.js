@@ -5,12 +5,12 @@
 // Agent terminals carry the label herdr.board=<task id>. A card can have several sessions;
 // each one is a row that jumps to its tab, or reopens the Claude session if the tab is gone.
 // An expanded card shows each session's last answer (store.py reads it from the transcript
-// when the agent finishes) and a reply box that types Anil's follow-up into the latest one.
-// Files (dropped, or picked with the clip) attach to the new task, to a card before its
-// agent starts (they go in its first message), or to the next reply once it has one.
+// when the agent finishes). Follow-ups go in the agent's own tab.
+// Files (dropped, or picked with the clip) attach to the new task, or to a card before its
+// agent starts (they go in its first message).
 // All writes go through store.py, which board-hc uses too.
 import { View, div, svg, image } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, Scrollbar, TextView } from "gpui-base";
+import { v_flex, h_flex, TextareaState, Textarea, Scrollbar, TextView } from "gpui-base";
 import { exec, hc, spaces, panes, terminals, run, theme, home, appHome, notify, readTextFile, checking, props, pickFiles, knownAgents } from "herdr";
 import { DIR, LABEL, START_GRACE_MS, loadTasks, take, watchBoard, store, sessionsOf, indexTerms, liveTerms, runsAgent, orchestrator, withFiles, attachFiles, detachFile, claimLaunch } from "./common.js";
 import { Watcher } from "./watch.js";
@@ -32,7 +32,6 @@ const FALLBACK = { claude: { key: "claude", name: "Claude Code", icon: "icons/cl
 const base = (path) => path.replace(/\/+$/, "").split("/").pop() || path;
 const short = (text) => text.length > 32 ? `${text.slice(0, 31)}…` : text;
 const merged = (a, b) => [...new Set([...(a ?? []), ...(b ?? [])])];
-const clock = (ms) => new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
 // This computer's open spaces with the folder they work in: the first terminal's live
 // folder, as the default mods take it, else the space's own folder.
@@ -60,13 +59,8 @@ export default class Board extends View {
     this.folders = [];
     this.picking = null;
     this.open = new Set(); // expanded cards
-    this.threads = {};
-    this.replies = {}; // reply box per card
-    this.replyNote = {}; // why a reply didn't go out
-    this.sending = new Set();
     this.attach = []; // files for the next new task
     this.claimTimers = new Set(); // expiry times of launch claims a redraw is set for
-    this.replyFiles = {}; // files for the next reply, per card
     this.filter = null; // a SECTIONS id shows only that section; null shows all
     this.agent = "claude"; // the agent the next new task starts
     this.agents = { ...FALLBACK }; // knownAgents() by key: name, icon, run, installed
@@ -99,7 +93,6 @@ export default class Board extends View {
         const all = kinds.has("all");
         if (all || kinds.has("tasks")) { await this.reload(); this.armClaimExpiry(cx); }
         if (all || kinds.has("events")) await this.loadEvents();
-        if (all || kinds.has("threads")) for (const id of this.open) this.loadThread(id, cx);
         cx.notify();
       });
     });
@@ -196,7 +189,7 @@ export default class Board extends View {
     cx.notify();
     let token = null;
     try {
-      // The claim returns the card's files as they are now; any attached after it go with a reply.
+      // The claim returns the card's files as they are now; any attached after it are refused.
       const claim = await claimLaunch(task.id, mode);
       if (!claim.claimed) return claim.why;
       token = claim.task.launching;
@@ -256,69 +249,16 @@ export default class Board extends View {
     });
   }
 
-  resumeCommand(task, s, extra = {}) {
-    const args = { argv: ["claude", "--resume", s.session], ...extra };
+  resumeCommand(task, s) {
+    const args = { argv: ["claude", "--resume", s.session] };
     if (s.folder) args.folder = s.folder;
     return spaces().some((x) => x.id === s.space)
       ? ["tab.new", { ...args, space: s.space, name: short(task.text) }]
       : ["space.new", args];
   }
 
-  // Made when the card opens: Herdr doesn't allow creating an input during render.
-  replyBox(id) {
-    if (!this.replies[id]) {
-      this.replies[id] = InputState.new({ placeholder: "Reply to the agent…" });
-      this.replies[id].on("submit", (_e, cx) => this.reply(id, cx));
-    }
-    return this.replies[id];
-  }
-
-  // Anil's follow-up goes straight to the card's latest session, only while it is idle or
-  // done; a closed tab is reopened (claude --resume, no focus) with the reply as its first
-  // message. The card leaves Done, and the agent's next finish reaches the orchestrator.
-  reply(id, cx) {
-    const task = this.tasks.find((x) => x.id === id), box = this.replies[id];
-    const files = this.replyFiles[id] ?? [], raw = box?.value() ?? "";
-    const typed = raw.trim() || (files.length ? "See the attached files." : "");
-    if (!task || !typed || this.sending.has(id)) return;
-    const text = withFiles(typed, files);
-    const s = sessionsOf(task).at(-1);
-    const live = s && terminals().find((x) => x.address === s.terminal);
-    const term = runsAgent(live, s) ? live : null;
-    const why = !s ? "No agent has started for this card yet."
-      : term && term.status === "blocked" ? "The agent is waiting on a prompt in its tab; answer it there."
-      : term && !["idle", "done"].includes(term.status) ? `The agent is ${term.status ?? "starting"}; send again when it stops.`
-      : !term && !s.session ? ((task.agent?.key ?? "claude") === "claude" ? "Its tab is gone and its Claude session id was never recorded." : "Its tab is gone, and only Claude sessions can be reopened.") : null;
-    this.replyNote[id] = why;
-    if (why) return cx.notify();
-    this.sending.add(id);
-    cx.notify();
-    cx.spawn(async (cx) => {
-      try {
-        let address = term?.address;
-        if (term) {
-          const r = await hc(["send", "--", address, text]);
-          if (r.code !== 0) throw new Error(r.stderr.trim() || "hc send failed");
-        } else {
-          const made = await this.launch(this.resumeCommand(task, s, { task: text, focus: false }), id);
-          address = made.terminal;
-          await this.saveSession(address, "set-session", id, s.terminal, { terminal: address, space: made.space, started: Date.now() });
-        }
-        // Keep what Anil typed or attached while it was sending.
-        if (box.value() === raw) box.set_value("");
-        this.replyFiles[id] = (this.replyFiles[id] ?? []).filter((f) => !files.includes(f));
-        await this.write("thread", id, address, "anil", text);
-        await this.write("set", id, { done: null, needs: null });
-        this.loadThread(id, cx);
-      } catch (e) { this.replyNote[id] = `Didn't send: ${e.message ?? e}`; }
-      this.sending.delete(id);
-      cx.notify();
-    });
-  }
-
-  // Files dropped on a card: before its agent starts they join the card (and its first
-  // message); once it has started or is starting (store.py decides, under its lock), they wait
-  // for the next reply, and the card opens to show them.
+  // Files dropped on a card join it (and its first message) only before a launch claims it
+  // (store.py decides, under its lock).
   attachToCard(task, paths, cx) {
     if (!paths?.length) return;
     const id = task.id;
@@ -326,10 +266,7 @@ export default class Board extends View {
       try {
         const r = await attachFiles(id, paths);
         take(this, r.tasks);
-        if (!r.attached) {
-          this.replyFiles[id] = merged(this.replyFiles[id], paths);
-          if (!this.open.has(id)) { this.open.add(id); this.replyBox(id); this.loadThread(id, cx); }
-        }
+        if (!r.attached) notify({ title: "Files not attached", body: "Files can only be added to a card before its agent starts.", level: "info", timeout: 4000 });
       } catch (e) { notify({ title: "Couldn't attach the files", body: String(e.message ?? e), level: "error" }); }
       cx.notify();
     });
@@ -404,14 +341,6 @@ export default class Board extends View {
         .child(svg("mods/pane/close.svg").size(9))))));
   }
 
-  loadThread(id, cx) {
-    cx.spawn(async (cx) => {
-      const text = await readTextFile(`${DIR}/threads/${id}.jsonl`).catch(() => null);
-      this.threads[id] = (text ?? "").split("\n").filter(Boolean).flatMap((l) => { try { return [JSON.parse(l)]; } catch { return []; } });
-      cx.notify();
-    });
-  }
-
   sectionOf(task, terms) {
     if (this.routing.has(task.id) || this.starting.has(task.id)) return "todo";
     if (task.done) return "done";
@@ -470,42 +399,10 @@ export default class Board extends View {
       .when(linked, (el) => el.child(div().flex_none().text_size(11).font_semibold().text_color(t.accent).child(term ? "Open ›" : "Reopen ›")));
   }
 
-  thread(task, t) {
-    const entries = this.threads[task.id] ?? [];
-    return v_flex().gap(6).mt(4).pt(6).border_t(1).border_color(t.border)
-      .child(div().text_size(11).font_semibold().text_color(t.dim).child("Messages to the agents"))
-      .when(!entries.length, (el) => el.child(div().text_size(11.5).text_color(t.dim).child("None yet.")))
-      .children(entries.map((e) => v_flex().gap(1)
-        .child(div().text_size(10.5).text_color(e.from === "anil" ? t.accent : t.dim)
-          .child(`${clock(e.at)} ${e.from === "anil" ? "Anil" : "Orchestrator"} → ${e.terminal}`))
-        .child(div().text_size(11.5).text_color(t.foreground).child(e.text))));
-  }
-
   answer(task, s, i, t) {
     return div().id(`answer-${task.id}-${i}`).mx(4).mb(4).px(8).py(6).rounded(5).bg(t.background).text_size(12)
       .cursor_default().on_click((_e, cx) => cx.stop_propagation())
       .child(TextView.markdown(`answer-md-${task.id}-${i}`, s.answer).selectable(true));
-  }
-
-  replyRow(task, t) {
-    const id = task.id, sending = this.sending.has(id);
-    return v_flex().id(`reply-${id}`).gap(3).mt(4).cursor_default()
-      .on_click((_e, cx) => cx.stop_propagation())
-      .child(h_flex().gap(6).items_center()
-        .child(div().id(`reply-input-${id}`).flex_1().h(28).px(8).flex().items_center().rounded(6).border_1().border_color(t.border)
-          .bg(t.background).cursor_text().on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-          .child(Input.new(this.replies[id]).flex_1().h_full().text_size(12).text_color(t.foreground)))
-        .child(this.clip(`reply-clip-${id}`, "Attach files to the reply", (paths, cx) => {
-          this.replyFiles[id] = merged(this.replyFiles[id], paths); cx.notify();
-        }, t))
-        .child(div().id(`reply-send-${id}`).flex_none().h(28).px(10).flex().items_center().rounded(6).border_1().border_color(t.border)
-          .text_size(11.5).text_color(sending ? t.dim : t.foreground).cursor_pointer().hover((st) => st.bg(t.hover))
-          .on_click((_e, cx) => { cx.stop_propagation(); this.reply(id, cx); })
-          .child(sending ? "Sending…" : "Send")))
-      .when(Boolean(this.replyFiles[id]?.length), (el) => el.child(this.chips(`reply-file-${id}`, this.replyFiles[id], t, (f, cx) => {
-        this.replyFiles[id] = this.replyFiles[id].filter((x) => x !== f); cx.notify();
-      })))
-      .when(Boolean(this.replyNote[id]), (el) => el.child(div().text_size(11).text_color(t.blocked).child(this.replyNote[id])));
   }
 
   card(task, section, terms, idx, t) {
@@ -518,7 +415,7 @@ export default class Board extends View {
       .cursor_pointer().hover((s) => s.bg(t.hover))
       .on_drop((e, cx) => this.attachToCard(task, e.paths, cx))
       .on_click((_e, cx) => {
-        if (expanded) this.open.delete(task.id); else { this.open.add(task.id); this.replyBox(task.id); this.loadThread(task.id, cx); }
+        if (expanded) this.open.delete(task.id); else this.open.add(task.id);
         cx.notify();
       })
       .child(h_flex().gap(6).items_start()
@@ -541,8 +438,7 @@ export default class Board extends View {
           .tooltip(unsure ? "Choose where an agent starts" : "Start a fresh agent for this card in another space")
           .on_click((_e, cx) => { cx.stop_propagation(); this.picking = this.picking === task.id ? null : task.id; cx.notify(); })
           .child(`${unsure ? "Pick a space" : "Move"} ${this.picking === task.id ? "▴" : "▾"}`))
-        .when(this.picking === task.id, (el) => el.child(this.picker(task, t))))
-      .when(expanded, (el) => el.child(this.thread(task, t)).when(sessions.length > 0 && Boolean(this.replies[task.id]), (el) => el.child(this.replyRow(task, t))));
+        .when(this.picking === task.id, (el) => el.child(this.picker(task, t))));
   }
 
   render() {

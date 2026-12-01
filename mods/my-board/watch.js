@@ -41,6 +41,7 @@ export class Watcher {
     this.disk = null;
     this.idleSince = {};
     this.pending = new Set(); // store writes in flight, so a render doesn't repeat them
+    this.followUps = {}; // task id -> the turn a follow-up started on, until store.py has the new one
     cx.spawn(async (cx) => {
       try {
         this.disk = await readTextFile(EVENTS);
@@ -169,15 +170,24 @@ export class Watcher {
     if (JSON.stringify(health) !== JSON.stringify(this.state.orchestrator)) { this.state.orchestrator = health; this.dirty = true; }
     const announced = new Set(this.state.announced);
     for (const task of this.tasks) {
+      // A follow-up's new turn is retried until store.py has it (or the card moved on).
+      const seen = this.followUps[task.id];
+      if (seen !== undefined && (task.turn ?? 0) !== seen) delete this.followUps[task.id];
+      else if (seen !== undefined) this.write(`follow-up-${task.id}`, "follow-up", task.id, String(seen));
       if (task.done) {
-        // A reply from Anil reopens it: its idle time starts then, not before it was done.
-        for (const term of liveTerms(task, idx)) delete this.idleSince[term.address];
+        // Anil typed in its agent's tab: the card leaves Done, and its idle time starts then.
+        const latest = sessionsOf(task).at(-1)?.terminal;
+        for (const term of liveTerms(task, idx)) {
+          delete this.idleSince[term.address];
+          if (term.address === latest && term.status === "working") this.followUp(task, term.address);
+        }
         continue;
       }
       const sessions = sessionsOf(task);
       // Agent events name the session (its terminal) and the card's turn, so a done from a
-      // stale event is refused once the card was moved or replied to (store.py finish).
-      const turn = `turn=${task.turn ?? 0}`;
+      // stale event is refused once the card was moved or followed up (store.py finish).
+      // A follow-up store.py doesn't have yet already counts.
+      const turn = () => `turn=${this.followUps[task.id] !== undefined ? this.followUps[task.id] + 1 : task.turn ?? 0}`;
       if (!sessions.length && !task.needs && !task.fallback && !announced.has(task.id)) {
         this.queue(`card-added ${task.id}: ${JSON.stringify(task.text)}`);
         this.state.announced.push(task.id);
@@ -191,20 +201,21 @@ export class Watcher {
         if (session && session !== sessions.at(-1)) continue;
         if (status === "working") {
           delete this.idleSince[t];
-          if (prev !== "working") { this.state.last[t] = "working"; this.dirty = true; }
+          if (prev === "finished" || prev === "stale") this.followUp(task, t);
+          else if (prev !== "working") { this.state.last[t] = "working"; this.dirty = true; }
           // Someone answered it: the card is no longer waiting on Anil.
           if (task.needs) this.write(`needs-${task.id}`, "set", task.id, { needs: null });
         } else if (status === "blocked") {
-          if (prev !== "blocked") { this.queue(`blocked ${task.id} ${t} ${turn}`); this.state.last[t] = "blocked"; }
+          if (prev !== "blocked") { this.queue(`blocked ${task.id} ${t} ${turn()}`); this.state.last[t] = "blocked"; }
         } else if (status === "idle" || status === "done") {
           this.idleSince[t] ??= now;
           if (prev === "working" || prev === "blocked") {
-            this.queue(`finished ${task.id} ${t} ${turn}`);
+            this.queue(`finished ${task.id} ${t} ${turn()}`);
             this.state.last[t] = "finished";
             // Its answer, read from the Claude transcript in code; none if it can't be read.
             if (sid ?? session?.session) this.write(`answer-${t}-${now}`, "answer", task.id, t, sid ?? session.session);
           } else if (prev !== "stale" && !task.needs && now - this.idleSince[t] > STALE_MS && now - (session?.started ?? 0) > START_GRACE_MS) {
-            this.queue(`idle ${task.id} ${t} ${turn} (${Math.round((now - this.idleSince[t]) / 60000)} min)`);
+            this.queue(`idle ${task.id} ${t} ${turn()} (${Math.round((now - this.idleSince[t]) / 60000)} min)`);
             this.state.last[t] = "stale";
           }
         }
@@ -214,6 +225,14 @@ export class Watcher {
     // disk before it is typed in, so a restart neither loses it nor fires it again.
     if (this.dirty) this.save();
     this.flush(all);
+  }
+
+  // The latest session is working again after it finished: a new turn (store.py follow-up).
+  // Recorded as working now, so its finish is reported even if it lands after that.
+  followUp(task, t) {
+    this.followUps[task.id] ??= task.turn ?? 0;
+    this.write(`follow-up-${task.id}`, "follow-up", task.id, String(this.followUps[task.id]));
+    if (this.state.last[t] !== "working") { this.state.last[t] = "working"; this.dirty = true; }
   }
 
   write(key, ...args) {

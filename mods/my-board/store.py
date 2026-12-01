@@ -11,13 +11,15 @@ Usage (the board mod runs these; each prints the whole board as JSON):
   python3 -I store.py set-session <task id> <terminal> '<fields json>'
   python3 -I store.py answer <task id> <terminal> <claude session id>
                                   store the agent's last answer, read from its Claude transcript
+  python3 -I store.py follow-up <task id> <turn>   its agent is working again: a new turn, out of
+                                  Done; a no-op unless the card is still on <turn>
   python3 -I store.py thread <task id> <terminal> <from> <text>    log a message in the card's thread
   python3 -I store.py example <folder> <task text>                remember a space Anil picked for a task
   python3 -I store.py attach <task id> '<paths json>'      add files before the card's agent starts;
                                   prints "attached": false (and changes nothing) once it has one
   python3 -I store.py detach <task id> <path>
   python3 -I store.py launch <task id> [new|move]
-                                  claim the card for a launch: later attaches wait for a reply;
+                                  claim the card for a launch: later attaches are refused;
                                   prints "claimed": false (and changes nothing) while another
                                   launch holds it, or ("new") once it has an agent
   python3 -I store.py release <task id> <token>    end that launch's claim (token: its "launching")
@@ -162,7 +164,7 @@ def started(task: dict) -> bool:
 
 
 def next_turn(task: dict) -> None:
-    """Counts what was sent to the card's agents (a new session, a reply, a follow-up), so a
+    """Counts each new piece of work for the card's agents (a new session, or a follow-up), so a
     queued event from before it can't mark the card done (finish)."""
     task["turn"] = (task.get("turn") or 0) + 1
 
@@ -199,7 +201,7 @@ def detach(task_id: str, path: str) -> tuple[list[dict], bool]:
 def launch(task_id: str, mode: str = "new") -> dict:
     """Claims the card for one launch under the lock: {"claimed", "task", "why"}. The task is the
     card as it is now, so the agent's first message has every file attached so far and later
-    ones go with a reply; its "launching" is the token release() takes. Refused (nothing
+    ones are refused; its "launching" is the token release() takes. Refused (nothing
     written) while another launch holds the card, and in mode "new" (routing) once the card has
     an agent; mode "move" (Anil picked a space for a card that has one) allows that."""
     result = {"claimed": False}
@@ -231,12 +233,25 @@ def release(task_id: str, token: int) -> list[dict]:
 
 def finish(task_id: str, turn: int) -> list[dict]:
     """Marks the card done, only if nothing was sent to its agents since `turn` (an event's, or
-    card get's): a queued event from an older session or turn can't close a moved or replied card."""
+    card get's): a queued event from an older session or turn can't close a moved or followed-up card."""
     def change(tasks):
         task = find(tasks, task_id)
         if (task.get("turn") or 0) != turn:
             raise ValueError(f"card {task_id} moved on (turn {task.get('turn') or 0}, not {turn}): not marked done")
         merge(task, {"done": now_ms(), "needs": None})
+    return mutate(change)
+
+
+def follow_up(task_id: str, turn: int) -> list[dict]:
+    """The card's latest agent started working again after it finished (Anil typed in its tab):
+    a new turn, so an event or verdict from before can't mark it done, and out of Done. Only from
+    the turn the watcher saw, so a retry or a move in between changes nothing."""
+    def change(tasks):
+        task = find(tasks, task_id)
+        if (task.get("turn") or 0) != turn:
+            return False
+        merge(task, {"done": None, "needs": None})
+        next_turn(task)
     return mutate(change)
 
 
@@ -372,6 +387,8 @@ def main(argv: list[str]) -> None:
         return
     elif cmd == "release" and len(rest) == 2:
         tasks = release(rest[0], int(rest[1]))
+    elif cmd == "follow-up" and len(rest) == 2:
+        tasks = follow_up(rest[0], int(rest[1]))
     elif cmd == "thread" and len(rest) == 4:
         append_thread(rest[0], rest[1], rest[3], rest[2])
         tasks = read()

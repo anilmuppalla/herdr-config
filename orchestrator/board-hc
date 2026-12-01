@@ -4,7 +4,7 @@
 The orchestrator runs restricted, in dontAsk mode, with only these commands allowed (see
 launch.sh and settings.json), so instructions it reads in another agent's output can't make
 it act outside them. It sends no free text to agents: `new` types only the card's own text,
-and follow-ups come from Anil's replies on the board. It works on this computer's spaces only.
+and Anil types follow-ups in the agent's own tab. It works on this computer's spaces only.
 It reads only agents recorded in a card's sessions.
 
   board-hc spaces                     local spaces: id, name, folder, agents
@@ -179,7 +179,7 @@ def new(card_id: str, rest: list[str]) -> None:
             fail(f"space {open_on['id']} ({open_on['name']}) is open on {folder}: use --space {open_on['id']}")
         cmd = ["space.new", {"folder": folder, "focus": False}]
     # One launch per card, claimed under the store's lock: a card that has an agent, or that
-    # another launch holds, is left alone. Files attached from here on wait for a reply.
+    # another launch holds, is left alone. Files attached from here on are refused.
     claim = store.launch(card_id)
     if not claim["claimed"]:
         out({"started": False, "why": f"not started: {claim['why']}"})
