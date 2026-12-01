@@ -1,6 +1,6 @@
 {
   "permissions": {
-    "defaultMode": "auto",
+    "defaultMode": "dontAsk",
     "allow": [
       "Bash(board-hc spaces)",
       "Bash(board-hc folders)", "Bash(board-hc examples)", "Bash(board-hc default)", "Bash(board-hc remember *)", "Bash(board-hc memory)",
@@ -9,14 +9,9 @@
       "Bash(board-hc get *)",
       "Bash(board-hc read *)",
       "Bash(board-hc wait *)",
-      "Bash(board-hc send *)",
       "Bash(board-hc new *)",
       "Bash(board-hc card *)",
       "Bash(board-hc --help)"
-    ],
-    "ask": [
-      "Bash(board-hc interrupt *)",
-      "Bash(board-hc kill *)"
     ],
     "deny": [
       "Bash(hc)",
@@ -27,6 +22,11 @@
       "Edit",
       "Write",
       "NotebookEdit"
+    ]
+  },
+  "hooks": {
+    "SessionStart": [
+      { "hooks": [ { "type": "command", "command": "python3 -I ~/.claude/hooks/herdr-session-label.py", "timeout": 10 } ] }
     ]
   }
 }
