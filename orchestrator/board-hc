@@ -53,6 +53,14 @@ import store  # noqa: E402
 
 PREFIX = "[orchestrator] "
 LABEL = "herdr.board"
+# Card agents run without permission prompts: Codex in approve-for-me mode, Cursor in Run Everything.
+NO_PROMPTS = {"codex": "--approve-for-me", "cursor": "--yolo"}
+
+
+def agent_argv(agent: dict) -> list[str]:
+    argv = list(agent.get("argv") or ["claude"])
+    flag = NO_PROMPTS.get(agent.get("key"))
+    return argv + [flag] if flag and flag not in argv else argv
 
 
 def fail(message: str) -> None:
@@ -180,7 +188,7 @@ def new(card_id: str, rest: list[str]) -> None:
     try:
         message = PREFIX + with_files(task["text"], task.get("files"))
         cmd[1]["task"] = message
-        cmd[1]["argv"] = (task.get("agent") or {}).get("argv") or ["claude"]
+        cmd[1]["argv"] = agent_argv(task.get("agent") or {})
         if cmd[0] == "tab.new":
             cmd[1]["name"] = task["text"] if len(task["text"]) <= 32 else task["text"][:31] + "…"
         made = json.loads(call("herdr-app", "do", cmd[0], json.dumps(cmd[1])) or "{}")

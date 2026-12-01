@@ -25,6 +25,8 @@ const SECTIONS = [
 const STATUS_COLOR = { working: "working", blocked: "blocked", done: "done", idle: "idle" };
 // The agents a new card can start, picked by icon; Claude is the default.
 const AGENTS = ["claude", "codex", "cursor"];
+// Card agents run without permission prompts: Codex in approve-for-me mode, Cursor in Run Everything.
+const NO_PROMPTS = { codex: "--approve-for-me", cursor: "--yolo" };
 const FALLBACK = { claude: { key: "claude", name: "Claude Code", icon: "icons/claude.svg", tint: false, run: ["claude"], installed: true } };
 
 const base = (path) => path.replace(/\/+$/, "").split("/").pop() || path;
@@ -199,7 +201,9 @@ export default class Board extends View {
       if (!claim.claimed) return claim.why;
       token = claim.task.launching;
       const message = withFiles(task.text, claim.task.files);
-      const argv = task.agent?.argv ?? ["claude"];
+      const argv = [...(task.agent?.argv ?? ["claude"])];
+      const flag = NO_PROMPTS[task.agent?.key];
+      if (flag && !argv.includes(flag)) argv.push(flag);
       // The tab starts in the folder the card records, not wherever the space's focused pane is.
       const folder = where.folder ?? openSpaces().find((s) => s.id === where.space)?.folder ?? null;
       const command = where.space
