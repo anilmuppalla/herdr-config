@@ -1,10 +1,11 @@
 #!/usr/bin/env -S python3 -I
 """The global orchestrator's only way to reach other terminals and the board.
 
-The orchestrator's settings deny `hc` and `herdr-app`, so instructions it reads in another
-agent's output can't make it act outside these commands. It works on this computer's spaces
-only. It runs only in the orchestrator's own terminal (labeled herdr.global). It reads any
-agent in a local space, but sends, interrupts and kills only agents tied to a board card.
+The orchestrator runs restricted, in dontAsk mode, with only these commands allowed (see
+launch.sh and settings.json), so instructions it reads in another agent's output can't make
+it act outside them. It sends no free text to agents: `new` types only the card's own text,
+and follow-ups come from Anil's replies on the board. It works on this computer's spaces only.
+It reads only agents recorded in a card's sessions.
 
   board-hc spaces                     local spaces: id, name, folder, agents
   board-hc folders                    candidate folders for a new space, and the space open on each
@@ -13,25 +14,25 @@ agent in a local space, but sends, interrupts and kills only agents tied to a bo
   board-hc default                    the folder for tasks with no repo or code target, and its space
   board-hc remember <text>            save a standing instruction from Anil (kept across fresh sessions)
   board-hc memory                     the saved instructions, oldest first
-  board-hc get <t>                    one agent: status, labels, foreground program
+  board-hc get <t>                    one card agent: status, labels, foreground program
   board-hc read <t> [--lines N]       its screen and history
   board-hc wait <t>                   until it stops working
-  board-hc send <card> <t> <text>     type "[orchestrator] <text>" into a card's agent when it is
-                                      idle or done (never forced), and log it in the card's thread
-  board-hc interrupt <t>              press a card agent's stop key
-  board-hc kill <t>                   end a card agent
-  board-hc new <card> --space <id> [message]
-  board-hc new <card> --folder <candidate folder> [message]
+  board-hc new <card> --space <id>
+  board-hc new <card> --folder <candidate folder>
                                       start the card's agent (Claude, Codex or Cursor, as Anil
                                       picked; Claude if none) in a new tab of a space, or in a
                                       new space opened on a candidate folder (board-hc folders);
-                                      it never takes focus. The message defaults to the card text;
-                                      the card's attached files are always listed after it.
+                                      it never takes focus. Its message is the card's text, with
+                                      the card's attached files listed after it.
+                                      A card that has an agent, or is being started, is left
+                                      alone ("started": false and why).
   board-hc card ls                    every card, with its sessions' live status
   board-hc card get <card>            one card, with its sessions and thread (and, before it has
                                       an agent, the examples and default that routing uses)
   board-hc card note <card> <text>    set the card's one-line last action
-  board-hc card done <card>           mark it done
+  board-hc card done <card> --turn <n>
+                                      mark it done, only if nothing was sent to its agents
+                                      since turn n (the event's turn, or card get's)
   board-hc card needs-you <card> <reason>
                                       hand it to Anil, with the reason in one line
 """
@@ -75,6 +76,9 @@ def get(terminal: str) -> dict:
 
 
 def check_self() -> None:
+    # Guards against running board-hc by mistake elsewhere, not against a hostile caller: any
+    # process can set this variable, and workers can run hc themselves. The boundary is the
+    # orchestrator's own permissions (launch.sh).
     me = os.environ.get("HC_TERMINAL_ID")
     if not me or "herdr.global" not in get(me).get("labels", {}):
         fail("not running in the global orchestrator's terminal")
@@ -112,11 +116,12 @@ def agent(terminal: str) -> dict:
     return t
 
 
-def card_agent(terminal: str, card: str | None = None) -> dict:
+def card_agent(terminal: str) -> dict:
+    """An agent recorded in a card's sessions. The herdr.board label alone isn't enough: it
+    outlives a deleted card, and any terminal can set it."""
     t = agent(terminal)
-    owner = t.get("labels", {}).get(LABEL)
-    if not owner or (card and owner != card):
-        fail(f"{terminal} is not an agent of card {card}" if card else f"{terminal} is not tied to a card")
+    if t["address"] not in cards_by_terminal():
+        fail(f"{terminal} is not an agent of a card on the board")
     return t
 
 
@@ -135,7 +140,7 @@ def with_files(text: str, files: list[str] | None) -> str:
 def with_status(task: dict, terms: dict[str, dict]) -> dict:
     sessions = [dict(s, status=(terms.get(s["terminal"]) or {}).get("status") or "gone") for s in store.sessions(task)]
     keep = ("id", "text", "files", "note", "needs", "done", "created")
-    return {**{k: task[k] for k in keep if task.get(k) is not None}, "sessions": sessions}
+    return {**{k: task[k] for k in keep if task.get(k) is not None}, "turn": task.get("turn") or 0, "sessions": sessions}
 
 
 def thread(card_id: str) -> list[dict]:
@@ -148,8 +153,8 @@ def thread(card_id: str) -> list[dict]:
 
 def new(card_id: str, rest: list[str]) -> None:
     card(card_id)
-    if len(rest) not in (2, 3) or rest[0] not in ("--space", "--folder"):
-        fail("usage: board-hc new <card> --space <id> | --folder <candidate> [message]")
+    if len(rest) != 2 or rest[0] not in ("--space", "--folder"):
+        fail("usage: board-hc new <card> --space <id> | --folder <candidate>")
     spaces = local_spaces()
     if rest[0] == "--space":
         space = next((s for s in spaces if s["id"] == rest[1]), None)
@@ -165,13 +170,19 @@ def new(card_id: str, rest: list[str]) -> None:
         if open_on:
             fail(f"space {open_on['id']} ({open_on['name']}) is open on {folder}: use --space {open_on['id']}")
         cmd = ["space.new", {"folder": folder, "focus": False}]
-    task = store.launch(card_id)  # files attached from here on wait for a reply
-    message = PREFIX + with_files(rest[2] if len(rest) == 3 else task["text"], task.get("files"))
-    cmd[1]["task"] = message
-    cmd[1]["argv"] = (task.get("agent") or {}).get("argv") or ["claude"]
-    if cmd[0] == "tab.new":
-        cmd[1]["name"] = task["text"] if len(task["text"]) <= 32 else task["text"][:31] + "…"
+    # One launch per card, claimed under the store's lock: a card that has an agent, or that
+    # another launch holds, is left alone. Files attached from here on wait for a reply.
+    claim = store.launch(card_id)
+    if not claim["claimed"]:
+        out({"started": False, "why": f"not started: {claim['why']}"})
+        return
+    task, token, made = claim["task"], claim["task"]["launching"], {}
     try:
+        message = PREFIX + with_files(task["text"], task.get("files"))
+        cmd[1]["task"] = message
+        cmd[1]["argv"] = (task.get("agent") or {}).get("argv") or ["claude"]
+        if cmd[0] == "tab.new":
+            cmd[1]["name"] = task["text"] if len(task["text"]) <= 32 else task["text"][:31] + "…"
         made = json.loads(call("herdr-app", "do", cmd[0], json.dumps(cmd[1])) or "{}")
         if not made.get("terminal"):
             fail(made.get("error") or "no terminal")
@@ -179,10 +190,16 @@ def new(card_id: str, rest: list[str]) -> None:
         store.add_session(card_id, {"terminal": made["terminal"], "space": made.get("space"), "folder": folder,
                                     "session": None, "started": int(time.time() * 1000)})
     except BaseException:
-        store.set_fields(card_id, {"launching": None})  # a failed launch frees the card for attaching
+        if made.get("terminal"):  # unlabeled or unrecorded, it would run the task where nothing sees it
+            try:
+                subprocess.run(["hc", "kill", "--", made["terminal"]], capture_output=True, timeout=30)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        store.release(card_id, token)  # a failed launch frees the card for attaching
         raise
-    store.set_fields(card_id, {"needs": None, "launching": None})
-    store.append_thread(card_id, made["terminal"], message)
+    store.set_fields(card_id, {"needs": None})
+    store.release(card_id, token)
+    store.append_thread(card_id, made["terminal"], message, advance=False)
     out({"terminal": made["terminal"], "space": made.get("space"), "folder": folder})
 
 
@@ -205,14 +222,14 @@ def card_command(rest: list[str]) -> None:
     elif sub == "note" and len(args) == 2:
         card(args[0])
         store.set_fields(args[0], {"note": " ".join(args[1].split())[:200]})
-    elif sub == "done" and len(args) == 1:
+    elif sub == "done" and len(args) == 3 and args[1] == "--turn" and args[2].isdigit():
         card(args[0])
-        store.set_fields(args[0], {"done": int(time.time() * 1000), "needs": None})
+        store.finish(args[0], int(args[2]))
     elif sub == "needs-you" and len(args) == 2:
         card(args[0])
         store.set_fields(args[0], {"needs": {"reason": " ".join(args[1].split())[:200], "at": int(time.time() * 1000)}})
     else:
-        fail("usage: board-hc card ls | get <card> | note <card> <text> | done <card> | needs-you <card> <reason>")
+        fail("usage: board-hc card ls | get <card> | note <card> <text> | done <card> --turn <n> | needs-you <card> <reason>")
 
 
 def main(argv: list[str]) -> None:
@@ -247,24 +264,12 @@ def main(argv: list[str]) -> None:
         card_command(rest)
     elif command == "new" and rest:
         new(rest[0], rest[1:])
-    elif command == "send" and len(rest) == 3:
-        card(rest[0])
-        t = card_agent(rest[1], rest[0])
-        status = (t.get("status") or {}).get("state")
-        if status not in ("idle", "done"):
-            fail(f"{t['address']} is {status}, not idle or done")
-        text = PREFIX + rest[2]
-        call("hc", "send", "--", t["address"], text)
-        store.append_thread(rest[0], t["address"], text)
-        print(f"sent to {t['address']}")
     elif command == "get" and len(rest) == 1:
-        out(agent(rest[0]))
+        out(card_agent(rest[0]))
     elif command == "read" and (len(rest) == 1 or (len(rest) == 3 and rest[1] == "--lines" and rest[2].isdigit())):
-        sys.exit(subprocess.run(["hc", "read", *rest[1:], "--", agent(rest[0])["address"]]).returncode)
+        sys.exit(subprocess.run(["hc", "read", *rest[1:], "--", card_agent(rest[0])["address"]]).returncode)
     elif command == "wait" and len(rest) == 1:
-        sys.exit(subprocess.run(["hc", "wait", "--", agent(rest[0])["address"]]).returncode)
-    elif command in ("interrupt", "kill") and len(rest) == 1:
-        sys.exit(subprocess.run(["hc", command, "--", card_agent(rest[0])["address"]]).returncode)
+        sys.exit(subprocess.run(["hc", "wait", "--", card_agent(rest[0])["address"]]).returncode)
     else:
         fail(f"unknown command or arguments: {' '.join(argv)} (see board-hc --help)")
 

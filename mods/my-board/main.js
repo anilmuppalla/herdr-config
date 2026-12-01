@@ -11,8 +11,8 @@
 // All writes go through store.py, which board-hc uses too.
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, Scrollbar, TextView } from "gpui-base";
-import { exec, hc, spaces, panes, terminals, run, theme, home, appHome, notify, readTextFile, watchFolder, checking, props, pickFiles, knownAgents } from "herdr";
-import { DIR, LABEL, START_GRACE_MS, loadTasks, store, sessionsOf, liveTerms, orchestrator, withFiles, attachFiles, claimLaunch } from "./common.js";
+import { exec, hc, spaces, panes, terminals, run, theme, home, appHome, notify, readTextFile, checking, props, pickFiles, knownAgents } from "herdr";
+import { DIR, LABEL, START_GRACE_MS, loadTasks, take, watchBoard, store, sessionsOf, indexTerms, liveTerms, runsAgent, orchestrator, withFiles, attachFiles, detachFile, claimLaunch } from "./common.js";
 import { Watcher } from "./watch.js";
 
 const ROUTE = `${appHome()}/mods/my-board/route.py`;
@@ -63,6 +63,7 @@ export default class Board extends View {
     this.replyNote = {}; // why a reply didn't go out
     this.sending = new Set();
     this.attach = []; // files for the next new task
+    this.claimTimers = new Set(); // expiry times of launch claims a redraw is set for
     this.replyFiles = {}; // files for the next reply, per card
     this.filter = null; // a SECTIONS id shows only that section; null shows all
     this.agent = "claude"; // the agent the next new task starts
@@ -81,9 +82,9 @@ export default class Board extends View {
     });
     if (checking()) return;
     cx.spawn(async (cx) => {
-      this.tasks = await loadTasks();
+      await this.reload();
       await this.loadEvents();
-      this.loaded = true;
+      this.armClaimExpiry(cx);
       cx.notify();
       this.loadFolders(cx);
       knownAgents().then((list) => {
@@ -92,14 +93,23 @@ export default class Board extends View {
       }).catch(() => {});
       // Cards the fallback router took that never got routed (the app closed meanwhile).
       for (const task of this.tasks) if (task.fallback && !sessionsOf(task).length && !task.needs) this.route(task, cx);
-      for (;;) {
-        await watchFolder(DIR);
-        this.tasks = await loadTasks();
-        await this.loadEvents();
-        for (const id of this.open) this.loadThread(id, cx);
+      await watchBoard(cx, async (kinds) => {
+        const all = kinds.has("all");
+        if (all || kinds.has("tasks")) { await this.reload(); this.armClaimExpiry(cx); }
+        if (all || kinds.has("events")) await this.loadEvents();
+        if (all || kinds.has("threads")) for (const id of this.open) this.loadThread(id, cx);
         cx.notify();
-      }
+      });
     });
+  }
+
+  // A board that can't be read keeps the one shown, with the error above it.
+  async reload() {
+    try {
+      take(this, await loadTasks());
+      this.loaded = true;
+      this.readError = null;
+    } catch (e) { this.readError = String(e.message ?? e); }
   }
 
   // The watcher's events.json: what is queued for the orchestrator, and its health.
@@ -127,8 +137,15 @@ export default class Board extends View {
   }
 
   async write(...args) {
-    try { this.tasks = await store(...args); }
+    try { take(this, await store(...args)); }
     catch (e) { notify({ title: "Board didn't save", body: String(e.message ?? e), level: "error" }); }
+  }
+
+  // Records a just-launched terminal as a card session, or ends it and throws: an agent the
+  // card doesn't record would run with nothing on the board following it.
+  async saveSession(terminal, ...args) {
+    try { take(this, await store(...args)); }
+    catch (e) { await hc(["kill", terminal]).catch(() => {}); throw e; }
   }
 
   add(cx) {
@@ -169,25 +186,32 @@ export default class Board extends View {
   }
 
   // Starts the card's agent (Claude for cards made before the picker) in the background. `herdr-app do` answers with the new terminal's address
-  // (run() returns nothing), which is then labeled with the task id.
-  async start(task, where, cx, note = null) {
+  // (run() returns nothing), which is then labeled with the task id. Mode "new" starts only a card
+  // with no agent, "move" one more; either way, never while another launch (the orchestrator's)
+  // holds the card. Returns why it didn't start, or null.
+  async start(task, where, cx, note = null, mode = "new") {
     this.starting.add(task.id);
     cx.notify();
+    let token = null;
     try {
       // The claim returns the card's files as they are now; any attached after it go with a reply.
-      const claimed = await claimLaunch(task.id);
-      const message = withFiles(task.text, claimed.files);
+      const claim = await claimLaunch(task.id, mode);
+      if (!claim.claimed) return claim.why;
+      token = claim.task.launching;
+      const message = withFiles(task.text, claim.task.files);
       const argv = task.agent?.argv ?? ["claude"];
+      // The tab starts in the folder the card records, not wherever the space's focused pane is.
+      const folder = where.folder ?? openSpaces().find((s) => s.id === where.space)?.folder ?? null;
       const command = where.space
-        ? ["tab.new", { space: where.space, argv, task: message, name: short(task.text), focus: false }]
-        : ["space.new", { folder: where.folder, argv, task: message, focus: false }];
+        ? ["tab.new", { space: where.space, ...(folder ? { folder } : {}), argv, task: message, name: short(task.text), focus: false }]
+        : ["space.new", { folder, argv, task: message, focus: false }];
       const made = await this.launch(command, task.id);
-      const folder = where.folder ?? openSpaces().find((s) => s.id === made.space)?.folder ?? null;
-      await this.write("session", task.id, { terminal: made.terminal, space: made.space, folder, session: null, started: Date.now() });
-      await this.write("set", task.id, { needs: null, done: null, note, launching: null });
+      await this.saveSession(made.terminal, "session", task.id, { terminal: made.terminal, space: made.space, folder, session: null, started: Date.now() });
+      await this.write("set", task.id, { needs: null, done: null, note });
     } catch (e) {
-      await this.write("set", task.id, { needs: { reason: `Couldn't start the agent: ${e.message ?? e}`, at: Date.now() }, launching: null });
+      await this.write("set", task.id, { needs: { reason: `Couldn't start the agent: ${e.message ?? e}`, at: Date.now() } });
     } finally {
+      if (token) await this.write("release", task.id, token);
       this.starting.delete(task.id);
       cx.notify();
     }
@@ -197,7 +221,11 @@ export default class Board extends View {
     const r = await exec("herdr-app", ["do", name, JSON.stringify(args)]);
     const made = JSON.parse(r.stdout || "{}");
     if (r.code !== 0 || !made.terminal) throw new Error(made.error || r.stderr.trim() || "no terminal");
-    await hc(["label", made.terminal, `${LABEL}=${taskId}`]).catch(() => {});
+    const label = await hc(["label", made.terminal, `${LABEL}=${taskId}`]).catch((e) => ({ code: 1, stderr: String(e) }));
+    if (label.code !== 0) { // unlabeled, board-hc and the watcher can't tie it to the card: end it
+      await hc(["kill", made.terminal]).catch(() => {});
+      throw new Error(`couldn't label its terminal: ${label.stderr?.trim() || "hc label failed"}`);
+    }
     return made;
   }
 
@@ -211,13 +239,13 @@ export default class Board extends View {
   // A session row: its live terminal, else (tab gone) its Claude session reopened in its
   // space, or in a new space on its folder, as my-reopen does.
   openSession(task, s, cx) {
-    const term = terminals().find((x) => x.address === s.terminal && x.state === "live");
-    if (term) return run("pane.focus", { terminal: term.address });
+    const term = terminals().find((x) => x.address === s.terminal);
+    if (runsAgent(term, s)) return run("pane.focus", { terminal: term.address });
     if (!s.session) return notify({ title: "That session can't be reopened", body: (task.agent?.key ?? "claude") === "claude" ? "Its Claude session id was never recorded." : "Only Claude sessions can be reopened.", level: "info", timeout: 3000 });
     cx.spawn(async (cx) => {
       try {
         const made = await this.launch(this.resumeCommand(task, s), task.id);
-        await this.write("set-session", task.id, s.terminal, { terminal: made.terminal, space: made.space });
+        await this.saveSession(made.terminal, "set-session", task.id, s.terminal, { terminal: made.terminal, space: made.space, started: Date.now() });
         run("pane.focus", { terminal: made.terminal });
       } catch (e) { notify({ title: "Couldn't reopen the session", body: String(e.message ?? e), level: "error" }); }
       cx.notify();
@@ -251,7 +279,8 @@ export default class Board extends View {
     if (!task || !typed || this.sending.has(id)) return;
     const text = withFiles(typed, files);
     const s = sessionsOf(task).at(-1);
-    const term = s && terminals().find((x) => x.address === s.terminal && x.state === "live");
+    const live = s && terminals().find((x) => x.address === s.terminal);
+    const term = runsAgent(live, s) ? live : null;
     const why = !s ? "No agent has started for this card yet."
       : term && term.status === "blocked" ? "The agent is waiting on a prompt in its tab; answer it there."
       : term && !["idle", "done"].includes(term.status) ? `The agent is ${term.status ?? "starting"}; send again when it stops.`
@@ -269,7 +298,7 @@ export default class Board extends View {
         } else {
           const made = await this.launch(this.resumeCommand(task, s, { task: text, focus: false }), id);
           address = made.terminal;
-          await this.write("set-session", id, s.terminal, { terminal: address, space: made.space });
+          await this.saveSession(address, "set-session", id, s.terminal, { terminal: address, space: made.space, started: Date.now() });
         }
         // Keep what Anil typed or attached while it was sending.
         if (box.value() === raw) box.set_value("");
@@ -292,7 +321,7 @@ export default class Board extends View {
     cx.spawn(async (cx) => {
       try {
         const r = await attachFiles(id, paths);
-        this.tasks = r.tasks;
+        take(this, r.tasks);
         if (!r.attached) {
           this.replyFiles[id] = merged(this.replyFiles[id], paths);
           if (!this.open.has(id)) { this.open.add(id); this.replyBox(id); this.loadThread(id, cx); }
@@ -302,8 +331,27 @@ export default class Board extends View {
     });
   }
 
+  // store.py refuses once a launch has claimed the card: the file is already in its first message.
   detachFromCard(task, path, cx) {
-    cx.spawn(async (cx) => { await this.write("detach", task.id, path); cx.notify(); });
+    cx.spawn(async (cx) => {
+      try {
+        const r = await detachFile(task.id, path);
+        take(this, r.tasks);
+        if (!r.detached) notify({ title: "That file can't be removed", body: "The card's agent is starting, and the file is already in its first message.", level: "info", timeout: 4000 });
+      } catch (e) { notify({ title: "Board didn't save", body: String(e.message ?? e), level: "error" }); }
+      cx.notify();
+    });
+  }
+
+  // A launch claim hides the file chips' remove buttons; redraw when an abandoned one
+  // expires (store.py's LAUNCH_MS) so they come back.
+  armClaimExpiry(cx) {
+    for (const task of this.tasks) {
+      const at = (task.launching ?? 0) + 120000;
+      if (sessionsOf(task).length || at <= Date.now() || this.claimTimers.has(at)) continue;
+      this.claimTimers.add(at);
+      cx.timer.after(at - Date.now() + 50, (cx) => { this.claimTimers.delete(at); cx.notify(); });
+    }
   }
 
   pickFor(onPicked, cx) {
@@ -380,7 +428,8 @@ export default class Board extends View {
     const moved = sessionsOf(task).length > 0;
     cx.spawn(async (cx) => {
       await this.write("example", c.folder, task.text);
-      await this.start(task, c.where, cx, `${moved ? "Moved" : "Space picked"} by Anil: ${c.label}`);
+      const why = await this.start(task, c.where, cx, `${moved ? "Moved" : "Space picked"} by Anil: ${c.label}`, moved ? "move" : "new");
+      if (why) notify({ title: "Agent not started", body: `This card: ${why}.`, level: "info", timeout: 4000 });
     });
   }
 
@@ -400,11 +449,11 @@ export default class Board extends View {
         .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(c.meta))));
   }
 
-  sessionRow(task, s, i, all, t) {
-    const term = all.find((x) => x.address === s.terminal && x.state === "live");
+  sessionRow(task, s, i, idx, t) {
+    const live = idx.byAddress.get(s.terminal), term = runsAgent(live, s) ? live : null;
     const status = term ? term.status ?? "starting" : "closed";
-    const space = spaces().find((x) => x.id === s.space);
-    const tab = term && space?.tabs.find((tb) => panes().some((p) => p.tab === tb.id && p.terminal === term.address));
+    const space = idx.spaces.get(s.space), tabId = term && idx.tabOf.get(term.address);
+    const tab = tabId && space?.tabs.find((tb) => tb.id === tabId);
     const where = [space?.name ?? (s.folder ? base(s.folder) : null), tab && (tab.named ? tab.name : `tab ${tab.index}`)].filter(Boolean).join(" / ");
     const linked = Boolean(term || s.session);
     return h_flex().id(`session-${task.id}-${i}`).h(22).gap(6).px(4).items_center().rounded(4).cursor_pointer()
@@ -455,7 +504,7 @@ export default class Board extends View {
       .when(Boolean(this.replyNote[id]), (el) => el.child(div().text_size(11).text_color(t.blocked).child(this.replyNote[id])));
   }
 
-  card(task, section, terms, all, t) {
+  card(task, section, terms, idx, t) {
     const sessions = sessionsOf(task);
     const state = this.routing.has(task.id) ? "Routing…" : this.starting.has(task.id) ? "Starting…"
       : !sessions.length && !task.needs ? (task.fallback ? null : "Waiting for the orchestrator…") : null;
@@ -481,7 +530,7 @@ export default class Board extends View {
       .when(Boolean(task.needs), (el) => el.child(div().text_size(11.5).text_color(t.blocked).child(task.needs.reason)))
       .when(Boolean(task.note), (el) => el.child(div().text_size(11.5).text_color(t.muted).when(!expanded, (d) => d.truncate()).child(task.note)))
       .when(sessions.length > 0, (el) => el.child(v_flex().gap(1).children(sessions.flatMap((s, i) =>
-        [this.sessionRow(task, s, i, all, t), ...(expanded && s.answer ? [this.answer(task, s, i, t)] : [])]))))
+        [this.sessionRow(task, s, i, idx, t), ...(expanded && s.answer ? [this.answer(task, s, i, t)] : [])]))))
       .when(unsure || (expanded && sessions.length > 0), (el) => el
         .child(div().id(`pick-open-${task.id}`).mt(2).px(6).py(2).rounded(5).border_1().border_color(t.border)
           .text_size(11.5).text_color(t.foreground).hover((s) => s.bg(t.hover)).cursor_pointer()
@@ -499,15 +548,19 @@ export default class Board extends View {
       return div().size_full().flex().items_center().justify_center().p(16).bg(t.background)
         .text_size(12).text_color(t.muted).child("Starting the global orchestrator…");
     }
-    const all = terminals();
+    // Looked up once per render: every card and session row reads from these.
+    const all = terminals(), idx = indexTerms(all);
+    idx.spaces = new Map(spaces().map((x) => [x.id, x]));
+    idx.tabOf = new Map(panes().filter((p) => p.terminal).map((p) => [p.terminal, p.tab]));
     const groups = Object.fromEntries(SECTIONS.map((s) => [s.id, []]));
     for (const task of this.tasks) {
-      const terms = liveTerms(task, all);
+      const terms = liveTerms(task, idx);
       groups[this.sectionOf(task, terms)].push([task, terms]);
     }
     groups.done.reverse(); // newest done first
     const orch = orchestrator(all);
     const stuck = orch && this.health?.terminal === orch.address && this.health.state === "needs-you";
+    if (!this.tasks.length) this.filter = null; // an empty board shows only its own message
     const shown = this.filter && SECTIONS.find((s) => s.id === this.filter);
     const filters = h_flex().id("board-filters").flex_none().px(10).py(6).gap(4).flex_wrap().border_b(1).border_color(t.border)
       .children([{ id: null, label: "All", count: this.tasks.length }, ...SECTIONS.map((s) => ({ ...s, count: groups[s.id].length }))].map((f) => {
@@ -524,7 +577,7 @@ export default class Board extends View {
         .child(div().size(7).rounded(4).bg(t[s.color]))
         .child(div().font_semibold().text_size(12).text_color(t.muted).child(s.label))
         .child(div().text_size(11).text_color(t.dim).child(String(groups[s.id].length))))
-      .children(groups[s.id].map(([task, terms]) => this.card(task, s.id, terms, all, t))));
+      .children(groups[s.id].map(([task, terms]) => this.card(task, s.id, terms, idx, t))));
     return v_flex().id("board").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border)
       .text_color(t.foreground).text_size(13)
       .child(h_flex().h(42).flex_none().px(14).gap(8).items_center().border_b(1).border_color(t.border)
@@ -552,13 +605,16 @@ export default class Board extends View {
         .when(this.attach.length > 0, (el) => el.child(this.chips("attach", this.attach, t, (f, cx) => {
           this.attach = this.attach.filter((x) => x !== f); cx.notify();
         }))))
+      .when(Boolean(this.readError), (el) => el.child(div().flex_none().px(14).py(6).border_b(1).border_color(t.border)
+        .text_size(11.5).text_color(t.blocked)
+        .child(`Couldn't read the board${this.loaded ? "; showing the last one read" : ""}: ${this.readError}`)))
       .when(this.tasks.length > 0, (el) => el.child(filters))
       .child(div().flex_1().min_h(0).relative()
         .child(v_flex().id("board-list").absolute().inset_0().overflow_y_scroll().p(10).gap(14)
           .children(sections)
           .when(Boolean(shown) && !groups[shown?.id]?.length, (el) => el.child(div().p(8).text_color(t.dim).child(`Nothing in ${shown.label}.`)))
           .when(!this.tasks.length, (el) => el.child(div().p(8).text_color(t.dim)
-            .child(this.loaded || checking() ? "No tasks. Type one above and press Enter." : "Reading tasks…"))))
+            .child(this.loaded || checking() || this.readError ? "No tasks. Type one above and press Enter." : "Reading tasks…"))))
         .child(Scrollbar.vertical("board-list").absolute().inset_0()));
   }
 }

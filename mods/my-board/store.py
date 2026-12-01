@@ -16,7 +16,15 @@ Usage (the board mod runs these; each prints the whole board as JSON):
   python3 -I store.py attach <task id> '<paths json>'      add files before the card's agent starts;
                                   prints "attached": false (and changes nothing) once it has one
   python3 -I store.py detach <task id> <path>
-  python3 -I store.py launch <task id>    claim the card for a launch: later attaches wait for a reply
+  python3 -I store.py launch <task id> [new|move]
+                                  claim the card for a launch: later attaches wait for a reply;
+                                  prints "claimed": false (and changes nothing) while another
+                                  launch holds it, or ("new") once it has an agent
+  python3 -I store.py release <task id> <token>    end that launch's claim (token: its "launching")
+  python3 -I store.py read                the board as it is (the mod's read when tasks.json is too big)
+
+Every board printed carries "rev", the file's revision: each write adds one, so a reader can
+drop an answer older than a board it already shows.
 """
 
 from __future__ import annotations  # Herdr may run macOS's Python 3.9
@@ -39,36 +47,54 @@ EXAMPLES = os.path.join(DIR, "examples.jsonl")  # Anil's manual space picks, new
 SETTINGS = os.path.join(DIR, "settings.json")  # {"default_folder": ...}
 DEFAULT_FOLDER = os.path.expanduser("~/Code/research")
 LAUNCH_MS = 120_000  # a launch claim older than this was a launch that died
+REV = 0  # the revision of the board last read or written
 
+
+
+def private(path: str, flags: int) -> int:
+    """open()'s opener for board files: new ones are readable by Anil only (0600)."""
+    return os.open(path, flags, 0o600)
+
+
+def makedirs(path: str) -> None:
+    """Board folders are 0700."""
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    os.chmod(path, 0o700)  # and one made before this was, too
 
 def read() -> list[dict]:
     """The cards. Only a missing file is an empty board: any other failure raises, so a
     write never replaces a board it couldn't read."""
+    global REV
     try:
         with open(FILE) as f:
             data = json.load(f)
     except FileNotFoundError:
+        REV = 0
         return []
     except ValueError as e:
         raise ValueError(f"{FILE} is not valid JSON: {e}") from e
     tasks = data.get("tasks") if isinstance(data, dict) else None
     if not isinstance(tasks, list):
         raise ValueError(f"{FILE} has no task list")
+    rev = data.get("rev")
+    REV = rev if isinstance(rev, int) else 0
     return tasks
 
 
 def mutate(change) -> list[dict]:
     """Runs change(tasks) under the lock and saves what it leaves, unless it returns False."""
-    os.makedirs(DIR, exist_ok=True)
-    with open(FILE + ".lock", "w") as lock:
+    global REV
+    makedirs(DIR)
+    with open(FILE + ".lock", "w", opener=private) as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         tasks = read()
         if change(tasks) is False:
             return tasks
         tmp = f"{FILE}.{os.getpid()}.tmp"
-        with open(tmp, "w") as f:
-            f.write(json.dumps({"tasks": tasks}, indent=2) + "\n")
+        with open(tmp, "w", opener=private) as f:
+            f.write(json.dumps({"rev": REV + 1, "tasks": tasks}, indent=2) + "\n")
         os.replace(tmp, FILE)
+        REV += 1
         return tasks
 
 
@@ -103,6 +129,7 @@ def add_session(task_id: str, session: dict) -> list[dict]:
     def change(tasks):
         task = find(tasks, task_id)
         sessions(task).append(session)
+        next_turn(task)
         # The newest session is the card's own terminal, space and folder (v1 fields).
         merge(task, {"terminal": session["terminal"], "space": session.get("space"), "folder": session.get("folder")})
     return mutate(change)
@@ -124,9 +151,20 @@ def now_ms() -> int:
     return int(time.time() * 1000)
 
 
+def claimed(task: dict) -> bool:
+    """Whether a launch holds the card now (its message is already built)."""
+    return now_ms() - (task.get("launching") or 0) < LAUNCH_MS
+
+
 def started(task: dict) -> bool:
-    """Whether the card has an agent, or one is being launched (its message is already built)."""
-    return bool(sessions(task)) or now_ms() - (task.get("launching") or 0) < LAUNCH_MS
+    """Whether the card has an agent, or one is being launched."""
+    return bool(sessions(task)) or claimed(task)
+
+
+def next_turn(task: dict) -> None:
+    """Counts what was sent to the card's agents (a new session, a reply, a follow-up), so a
+    queued event from before it can't mark the card done (finish)."""
+    task["turn"] = (task.get("turn") or 0) + 1
 
 
 def attach(task_id: str, paths: list[str]) -> tuple[list[dict], bool]:
@@ -143,46 +181,87 @@ def attach(task_id: str, paths: list[str]) -> tuple[list[dict], bool]:
     return mutate(change), attached
 
 
-def detach(task_id: str, path: str) -> list[dict]:
-    """Removes a file, only before the card's agent starts: after, it is in the agent's message."""
+def detach(task_id: str, path: str) -> tuple[list[dict], bool]:
+    """Removes a file, only before the card's agent starts: after, it is in the agent's message.
+    False (nothing written) once it has started or is starting."""
+    detached = False
+
     def change(tasks):
+        nonlocal detached
         task = find(tasks, task_id)
         if started(task):
             return False
         merge(task, {"files": [f for f in task.get("files") or [] if f != path] or None})
-    return mutate(change)
+        detached = True
+    return mutate(change), detached
 
 
-def launch(task_id: str) -> dict:
-    """Claims the card for a launch and returns it as it is now, so the agent's first message
-    has every file attached so far and later ones go with a reply instead."""
-    claimed = {}
+def launch(task_id: str, mode: str = "new") -> dict:
+    """Claims the card for one launch under the lock: {"claimed", "task", "why"}. The task is the
+    card as it is now, so the agent's first message has every file attached so far and later
+    ones go with a reply; its "launching" is the token release() takes. Refused (nothing
+    written) while another launch holds the card, and in mode "new" (routing) once the card has
+    an agent; mode "move" (Anil picked a space for a card that has one) allows that."""
+    result = {"claimed": False}
 
     def change(tasks):
         task = find(tasks, task_id)
-        task["launching"] = now_ms()
-        claimed.update(task)
+        if claimed(task):
+            result["why"] = "another launch is starting its agent"
+        elif mode == "new" and sessions(task):
+            result["why"] = f"it already has an agent ({sessions(task)[-1].get('terminal')})"
+        else:
+            task["launching"] = now_ms()
+            result["claimed"] = True
+        result["task"] = dict(task)
+        return result["claimed"]
     mutate(change)
-    return claimed
+    return result
 
 
-def append_thread(task_id: str, terminal: str, text: str, sender: str = "orchestrator") -> None:
-    """One line per message sent to the card's agents (by the orchestrator or by Anil)."""
-    os.makedirs(THREADS, exist_ok=True)
+def release(task_id: str, token: int) -> list[dict]:
+    """Ends a launch's claim, only if it is still that launch's (a stale one may have been taken over)."""
+    def change(tasks):
+        task = find(tasks, task_id)
+        if task.get("launching") != token:
+            return False
+        task.pop("launching")
+    return mutate(change)
+
+
+def finish(task_id: str, turn: int) -> list[dict]:
+    """Marks the card done, only if nothing was sent to its agents since `turn` (an event's, or
+    card get's): a queued event from an older session or turn can't close a moved or replied card."""
+    def change(tasks):
+        task = find(tasks, task_id)
+        if (task.get("turn") or 0) != turn:
+            raise ValueError(f"card {task_id} moved on (turn {task.get('turn') or 0}, not {turn}): not marked done")
+        merge(task, {"done": now_ms(), "needs": None})
+    return mutate(change)
+
+
+def append_thread(task_id: str, terminal: str, text: str, sender: str = "orchestrator", advance: bool = True) -> None:
+    """One line per message sent to the card's agents (by the orchestrator or by Anil). advance=False
+    for a launch's first message: add_session already counted that turn."""
+    if advance:
+        mutate(lambda tasks: next_turn(find(tasks, task_id)))
+    else:
+        find(read(), task_id)
+    makedirs(THREADS)
     line = json.dumps({"at": now_ms(), "terminal": terminal, "text": text, "from": sender}) + "\n"
-    with open(os.path.join(THREADS, f"{os.path.basename(task_id)}.jsonl"), "a") as f:
+    with open(os.path.join(THREADS, f"{os.path.basename(task_id)}.jsonl"), "a", opener=private) as f:
         f.write(line)
 
 
 def add_example(folder: str, text: str) -> None:
-    os.makedirs(DIR, exist_ok=True)
-    with open(EXAMPLES, "a") as f:
+    makedirs(DIR)
+    with open(EXAMPLES, "a", opener=private) as f:
         f.write(json.dumps({"at": int(time.time() * 1000), "task": text, "folder": folder}) + "\n")
 
 
 def remember(text: str) -> None:
-    os.makedirs(DIR, exist_ok=True)
-    with open(MEMORY, "a") as f:
+    makedirs(DIR)
+    with open(MEMORY, "a", opener=private) as f:
         f.write(json.dumps({"at": int(time.time() * 1000), "text": text}) + "\n")
 
 
@@ -282,20 +361,25 @@ def main(argv: list[str]) -> None:
         tasks = read()
     elif cmd == "attach" and len(rest) == 2:
         tasks, attached = attach(rest[0], json.loads(rest[1]))
-        print(json.dumps({"tasks": tasks, "attached": attached}))
+        print(json.dumps({"tasks": tasks, "rev": REV, "attached": attached}))
         return
     elif cmd == "detach" and len(rest) == 2:
-        tasks = detach(*rest)
-    elif cmd == "launch" and len(rest) == 1:
-        print(json.dumps({"task": launch(rest[0])}))
+        tasks, detached = detach(*rest)
+        print(json.dumps({"tasks": tasks, "rev": REV, "detached": detached}))
         return
+    elif cmd == "launch" and len(rest) in (1, 2) and (rest[1:] or ["new"])[0] in ("new", "move"):
+        print(json.dumps(launch(*rest)))
+        return
+    elif cmd == "release" and len(rest) == 2:
+        tasks = release(rest[0], int(rest[1]))
     elif cmd == "thread" and len(rest) == 4:
-        find(read(), rest[0])
         append_thread(rest[0], rest[1], rest[3], rest[2])
+        tasks = read()
+    elif cmd == "read" and not rest:
         tasks = read()
     else:
         sys.exit(__doc__)
-    print(json.dumps({"tasks": tasks}))
+    print(json.dumps({"tasks": tasks, "rev": REV}))
 
 
 if __name__ == "__main__":

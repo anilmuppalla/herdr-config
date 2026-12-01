@@ -11,8 +11,8 @@
 // "ready" routes new cards; otherwise the panel uses route.py.
 // Fresh sessions: every few minutes, while it is idle with nothing queued, session.py says
 // whether the session is too big or too old; if so it is ended and launch.sh starts fresh.
-import { hc, exec, terminals, layout, readTextFile, writeTextFile, watchFolder, run, machines, shared, home, appHome, notify } from "herdr";
-import { DIR, LABEL, GLOBAL, START_GRACE_MS, loadTasks, store, sessionsOf, liveTerms, orchestrator } from "./common.js";
+import { hc, exec, terminals, layout, readTextFile, writeTextFile, run, machines, shared, home, appHome, notify } from "herdr";
+import { DIR, LABEL, GLOBAL, START_GRACE_MS, loadTasks, take, watchBoard, store, sessionsOf, indexTerms, liveTerms, orchestrator } from "./common.js";
 
 const EVENTS = `${DIR}/events.json`;
 const LAUNCH = `${appHome()}/orchestrator/launch.sh`;
@@ -46,17 +46,26 @@ export class Watcher {
         this.disk = await readTextFile(EVENTS);
         if (this.disk) this.state = { ...this.state, ...JSON.parse(this.disk) };
       } catch {}
-      this.tasks = await loadTasks();
-      this.loaded = true;
+      await this.reload();
       this.ensureGlobal();
       cx.notify();
-      for (;;) {
-        await watchFolder(DIR);
-        this.tasks = await loadTasks();
+      await watchBoard(cx, async (kinds) => {
+        if (!kinds.has("tasks") && !kinds.has("all")) return; // its own events.json writes, threads
+        await this.reload();
         cx.notify();
-      }
+      });
     });
-    cx.timer.every(15000, (cx) => { this.ensureGlobal().then(() => this.maybeFresh()); cx.notify(); });
+    cx.timer.every(15000, (cx) => {
+      this.ensureGlobal().then(() => this.maybeFresh());
+      if (!this.loaded) cx.spawn(async (cx) => { await this.reload(); cx.notify(); });
+      cx.notify();
+    });
+  }
+
+  // A board that can't be read keeps the last good one: an empty board would re-announce
+  // every card. Nothing is observed until the first good read.
+  async reload() {
+    try { take(this, await loadTasks()); this.loaded = true; } catch {}
   }
 
   // Keeps one orchestrator running (a lost one comes back as a plain shell: ended and
@@ -155,55 +164,62 @@ export class Watcher {
   // re-renders for the idle check.
   observe() {
     if (!this.loaded) return;
-    const all = terminals(), now = Date.now();
+    const all = terminals(), idx = indexTerms(all), now = Date.now();
     const health = this.health(all);
     if (JSON.stringify(health) !== JSON.stringify(this.state.orchestrator)) { this.state.orchestrator = health; this.dirty = true; }
     const announced = new Set(this.state.announced);
     for (const task of this.tasks) {
       if (task.done) {
         // A reply from Anil reopens it: its idle time starts then, not before it was done.
-        for (const term of liveTerms(task, all)) delete this.idleSince[term.address];
+        for (const term of liveTerms(task, idx)) delete this.idleSince[term.address];
         continue;
       }
       const sessions = sessionsOf(task);
+      // Agent events name the session (its terminal) and the card's turn, so a done from a
+      // stale event is refused once the card was moved or replied to (store.py finish).
+      const turn = `turn=${task.turn ?? 0}`;
       if (!sessions.length && !task.needs && !task.fallback && !announced.has(task.id)) {
         this.queue(`card-added ${task.id}: ${JSON.stringify(task.text)}`);
         this.state.announced.push(task.id);
       }
-      for (const term of liveTerms(task, all)) {
+      for (const term of liveTerms(task, idx)) {
         const t = term.address, prev = this.state.last[t], status = term.status;
         const session = sessions.find((s) => s.terminal === t);
         const sid = term.labels?.["claude.session"];
         if (session && sid && session.session !== sid) this.write(`sid-${t}-${sid}`, "set-session", task.id, t, { session: sid });
+        // An older session (the card moved on) gets no events: the turn names the newest one's work.
+        if (session && session !== sessions.at(-1)) continue;
         if (status === "working") {
           delete this.idleSince[t];
           if (prev !== "working") { this.state.last[t] = "working"; this.dirty = true; }
           // Someone answered it: the card is no longer waiting on Anil.
           if (task.needs) this.write(`needs-${task.id}`, "set", task.id, { needs: null });
         } else if (status === "blocked") {
-          if (prev !== "blocked") { this.queue(`blocked ${task.id} ${t}`); this.state.last[t] = "blocked"; }
+          if (prev !== "blocked") { this.queue(`blocked ${task.id} ${t} ${turn}`); this.state.last[t] = "blocked"; }
         } else if (status === "idle" || status === "done") {
           this.idleSince[t] ??= now;
           if (prev === "working" || prev === "blocked") {
-            this.queue(`finished ${task.id} ${t}`);
+            this.queue(`finished ${task.id} ${t} ${turn}`);
             this.state.last[t] = "finished";
             // Its answer, read from the Claude transcript in code; none if it can't be read.
             if (sid ?? session?.session) this.write(`answer-${t}-${now}`, "answer", task.id, t, sid ?? session.session);
           } else if (prev !== "stale" && !task.needs && now - this.idleSince[t] > STALE_MS && now - (session?.started ?? 0) > START_GRACE_MS) {
-            this.queue(`idle ${task.id} ${t} (${Math.round((now - this.idleSince[t]) / 60000)} min)`);
+            this.queue(`idle ${task.id} ${t} ${turn} (${Math.round((now - this.idleSince[t]) / 60000)} min)`);
             this.state.last[t] = "stale";
           }
         }
       }
     }
-    this.flush(all);
+    // Saved before sent (flush waits for it): an event and the state marking it fired reach
+    // disk before it is typed in, so a restart neither loses it nor fires it again.
     if (this.dirty) this.save();
+    this.flush(all);
   }
 
   write(key, ...args) {
     if (this.pending.has(key)) return;
     this.pending.add(key);
-    store(...args).then((tasks) => { this.tasks = tasks; }).catch(() => {}).finally(() => this.pending.delete(key));
+    store(...args).then((tasks) => take(this, tasks)).catch(() => {}).finally(() => this.pending.delete(key));
   }
 
   flush(all) {
@@ -212,8 +228,8 @@ export class Watcher {
     const batch = this.state.queue.slice();
     const text = batch.length === 1 ? `[board] ${batch[0]}` : `[board] ${batch.length} events:\n${batch.map((e) => `- ${e}`).join("\n")}`;
     this.sending = true;
-    hc(["send", "--", orch.address, text]).then((r) => {
-      if (r.code !== 0) return;
+    (this.saving ?? Promise.resolve(true)).then((saved) => saved && hc(["send", "--", orch.address, text])).then((r) => {
+      if (r?.code !== 0) return;
       this.lastSent = Date.now();
       this.state.queue = this.state.queue.slice(batch.length);
       this.dirty = true;
@@ -233,7 +249,9 @@ export class Watcher {
       try { await writeTextFile(EVENTS, text, this.disk); }
       catch { this.disk = await readTextFile(EVENTS); await writeTextFile(EVENTS, text, this.disk); }
       this.disk = text;
-    }).catch(() => {});
+      return true;
+    }).catch(() => { this.dirty = true; return false; }); // retried on the next render; flush waits
+    return this.saving;
   }
 }
 
