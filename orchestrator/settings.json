@@ -11,6 +11,9 @@
       "Bash(board-hc wait *)",
       "Bash(board-hc new *)",
       "Bash(board-hc card *)",
+      "Bash(board-hc diff *)",
+      "Bash(board-hc merge *)",
+      "Bash(board-hc push)",
       "Bash(board-hc --help)"
     ],
     "deny": [

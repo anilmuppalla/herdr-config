@@ -3,8 +3,9 @@
 
 The orchestrator runs restricted, in dontAsk mode, with only these commands allowed (see
 launch.sh and settings.json), so instructions it reads in another agent's output can't make
-it act outside them. It sends no free text to agents: `new` types only the card's own text,
-and Anil types follow-ups in the agent's own tab. It works on this computer's spaces only.
+it act outside them. It sends no free text to agents: `new` types only the card's own text
+(and, for a code card, which worktree to work in), and Anil types follow-ups in the agent's
+own tab. It works on this computer's spaces only.
 It reads only agents recorded in a card's sessions.
 
   board-hc spaces                     local spaces: id, name, folder, agents
@@ -26,6 +27,22 @@ It reads only agents recorded in a card's sessions.
                                       the card's attached files listed after it.
                                       A card that has an agent, or is being started, is left
                                       alone ("started": false and why).
+                                      A code card (its folder is in a git repo and isn't the
+                                      default folder) gets its own git worktree on branch
+                                      board/<card>, in a new space; the card records its repo,
+                                      base branch, branch and worktree.
+  board-hc diff <card>                a code card's commits, uncommitted files and diff against
+                                      its base branch, and the exact commit to merge
+  board-hc merge <card> <commit>      merge a done herdr-app card's branch into main as one
+                                      squashed commit, at the commit `diff` showed (refused if
+                                      the branch moved): the merge
+                                      is tried in a scratch worktree and herdr-app check runs on
+                                      every mod it changes (and every JSON file is parsed); main
+                                      moves only if both pass. Refused while main or the card's
+                                      worktree has uncommitted changes. "merged": true or false
+                                      and why; exits 1 when not merged.
+  board-hc push                       push main to origin, only when main is the last merge that
+                                      passed its check. Never forces, never pushes another ref.
   board-hc card ls                    every card, with its sessions' live status
   board-hc card get <card>            one card, with its sessions and thread (and, before it has
                                       an agent, the examples and default that routing uses)
@@ -35,14 +52,19 @@ It reads only agents recorded in a card's sessions.
                                       since turn n (the event's turn, or card get's)
   board-hc card needs-you <card> <reason>
                                       hand it to Anil, with the reason in one line
+                                      (a done card comes out of Done)
 """
 
 from __future__ import annotations  # Herdr may run macOS's Python 3.9
 
+import fcntl
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -52,6 +74,10 @@ import route  # noqa: E402  the same candidate folders the board's router uses
 import store  # noqa: E402
 
 PREFIX = "[orchestrator] "
+APP = os.path.realpath(os.path.join(HERE, ".."))  # the herdr-app repo: the only one merge and push touch
+WORKTREES = os.path.expanduser("~/.herdr/worktrees")  # code cards' worktrees (the shipped New worktree's default)
+CARD_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$")  # safe in a branch name and a folder name
+DIFF_LINES = 4000
 LABEL = "herdr.board"
 # Card agents run without permission prompts: Codex in approve-for-me mode, Cursor in Run Everything.
 NO_PROMPTS = {"codex": "--approve-for-me", "cursor": "--yolo"}
@@ -140,6 +166,52 @@ def card(card_id: str) -> dict:
         fail(str(e.args[0]))
 
 
+def git(cwd: str, *args: str, check: bool = True, timeout: int = 120) -> subprocess.CompletedProcess:
+    # Never wait on a password prompt; ignore replace refs, which would let what's checked differ from what's pushed.
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_NO_REPLACE_OBJECTS="1")
+    # No hooks: a branch's agent could have written one, and merge and push must do only what they say.
+    r = subprocess.run(["git", "-C", cwd, "-c", "core.hooksPath=/dev/null", *args], capture_output=True, text=True,
+                       timeout=timeout, env=env)
+    if check and r.returncode != 0:
+        fail(f"git {args[0]}: {(r.stderr or r.stdout).strip()}")
+    return r
+
+
+def code_repo(folder: str) -> dict | None:
+    """The repo a folder is in, as {"repo": its main checkout, "base": that checkout's branch},
+    or None: not in a git repo, a bare repo, or the default folder (tasks with no code target)."""
+    if os.path.realpath(folder) == os.path.realpath(store.default_folder()):
+        return None
+    r = git(folder, "worktree", "list", "--porcelain", check=False)
+    if r.returncode != 0:
+        return None
+    first = r.stdout.split("\n\n")[0].splitlines()  # the main checkout comes first
+    main = next((line[9:] for line in first if line.startswith("worktree ")), None)
+    if not main or "bare" in first:
+        return None
+    base = next((line[18:] for line in first if line.startswith("branch refs/heads/")), None)
+    if not base:
+        fail(f"{main} is not on a branch: a code card's worktree branches from it")
+    return {"repo": main, "base": base}
+
+
+def make_worktree(card_id: str, repo: dict) -> dict:
+    branch = f"board/{card_id}"
+    path = os.path.join(WORKTREES, os.path.basename(repo["repo"]), f"board-{card_id}")
+    if os.path.exists(path):
+        fail(f"{path} already exists")
+    git(repo["repo"], "worktree", "add", "-b", branch, path, repo["base"])
+    return {**repo, "branch": branch, "worktree": path}
+
+
+def drop_worktree(tree: dict) -> None:
+    for args in (["worktree", "remove", "--force", tree["worktree"]], ["branch", "-D", tree["branch"]]):
+        try:
+            subprocess.run(["git", "-C", tree["repo"], *args], capture_output=True, timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
 def with_files(text: str, files: list[str] | None) -> str:
     """The message with the card's attached files after it (the board's withFiles does the same)."""
     return text + "\n\nAttached files:\n" + "\n".join(f"- {f}" for f in files) if files else text
@@ -147,7 +219,7 @@ def with_files(text: str, files: list[str] | None) -> str:
 
 def with_status(task: dict, terms: dict[str, dict]) -> dict:
     sessions = [dict(s, status=(terms.get(s["terminal"]) or {}).get("status") or "gone") for s in store.sessions(task)]
-    keep = ("id", "text", "files", "note", "needs", "done", "created")
+    keep = ("id", "text", "files", "note", "needs", "done", "created", "repo", "base", "branch", "worktree", "merged")
     return {**{k: task[k] for k in keep if task.get(k) is not None}, "turn": task.get("turn") or 0, "sessions": sessions}
 
 
@@ -161,6 +233,8 @@ def thread(card_id: str) -> list[dict]:
 
 def new(card_id: str, rest: list[str]) -> None:
     card(card_id)
+    if not CARD_ID.match(card_id):
+        fail(f"{card_id} is not a card id board-hc can name a branch after")
     if len(rest) != 2 or rest[0] not in ("--space", "--folder"):
         fail("usage: board-hc new <card> --space <id> | --folder <candidate>")
     spaces = local_spaces()
@@ -178,15 +252,21 @@ def new(card_id: str, rest: list[str]) -> None:
         if open_on:
             fail(f"space {open_on['id']} ({open_on['name']}) is open on {folder}: use --space {open_on['id']}")
         cmd = ["space.new", {"folder": folder, "focus": False}]
+    repo = code_repo(folder)
     # One launch per card, claimed under the store's lock: a card that has an agent, or that
     # another launch holds, is left alone. Files attached from here on are refused.
     claim = store.launch(card_id)
     if not claim["claimed"]:
         out({"started": False, "why": f"not started: {claim['why']}"})
         return
-    task, token, made = claim["task"], claim["task"]["launching"], {}
+    task, token, made, tree = claim["task"], claim["task"]["launching"], {}, None
     try:
         message = PREFIX + with_files(task["text"], task.get("files"))
+        if repo:  # a code card works in its own worktree, in a space of its own
+            tree = make_worktree(card_id, repo)
+            folder = tree["worktree"]
+            cmd = ["space.new", {"folder": folder, "focus": False}]
+            message += f"\n\nWork in the git worktree {folder}, on branch {tree['branch']}, and commit your changes there."
         cmd[1]["task"] = message
         cmd[1]["argv"] = agent_argv(task.get("agent") or {})
         if cmd[0] == "tab.new":
@@ -197,18 +277,199 @@ def new(card_id: str, rest: list[str]) -> None:
         call("hc", "label", made["terminal"], f"{LABEL}={card_id}")
         store.add_session(card_id, {"terminal": made["terminal"], "space": made.get("space"), "folder": folder,
                                     "session": None, "started": int(time.time() * 1000)})
+        if tree:
+            store.set_fields(card_id, tree)
     except BaseException:
         if made.get("terminal"):  # unlabeled or unrecorded, it would run the task where nothing sees it
             try:
                 subprocess.run(["hc", "kill", "--", made["terminal"]], capture_output=True, timeout=30)
             except (OSError, subprocess.SubprocessError):
                 pass
+        if tree:
+            drop_worktree(tree)
         store.release(card_id, token)  # a failed launch frees the card for attaching
         raise
     store.set_fields(card_id, {"needs": None})
     store.release(card_id, token)
     store.append_thread(card_id, made["terminal"], message, advance=False)
     out({"terminal": made["terminal"], "space": made.get("space"), "folder": folder})
+
+
+def code_card(card_id: str) -> dict:
+    """The card's repo, base, branch and worktree, checked: tasks.json is also written by the board
+    and by hand, so nothing stored reaches git unchecked. Adds base_sha and head_sha."""
+    task = card(card_id)
+    if not task.get("branch"):
+        fail(f"card {card_id} has no branch (not a code card)")
+    if not CARD_ID.match(card_id) or task["branch"] != f"board/{card_id}":
+        fail(f"card {card_id}'s branch is not board/{card_id}")
+    repo, base, tree = task.get("repo"), task.get("base"), task.get("worktree")
+    if not all(isinstance(x, str) and x for x in (repo, base, tree)) or not os.path.isabs(repo) or not os.path.isabs(tree):
+        fail(f"card {card_id} has no valid repo, base and worktree")
+    if base.startswith("-") or git(repo, "check-ref-format", "--branch", base, check=False).returncode != 0:
+        fail(f"card {card_id}'s base {base!r} is not a branch name")
+
+    def sha(branch: str) -> str:
+        return git(repo, "rev-parse", "--verify", "--end-of-options", f"refs/heads/{branch}^{{commit}}").stdout.strip()
+    return {**task, "base_sha": sha(base), "head_sha": sha(task["branch"])}
+
+
+def diff(card_id: str) -> None:
+    t = code_card(card_id)
+    base, head = t["base_sha"], t["head_sha"]
+    log = git(t["repo"], "log", "--oneline", "--no-color", f"{base}..{head}").stdout
+    dirty = git(t["worktree"], "status", "--porcelain").stdout if os.path.isdir(t["worktree"]) else "(worktree is gone)\n"
+    patch = git(t["repo"], "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--stat", "--patch",
+                f"{base}...{head}").stdout
+    lines = patch.splitlines()
+    cut = len(lines) > DIFF_LINES
+    if cut:
+        lines = lines[:DIFF_LINES] + [f"... DIFF CUT: {len(lines) - DIFF_LINES} more lines not shown, so this review is incomplete"]
+    print(f"branch {t['branch']} at {head}, against {t['base']}\n"
+          f"merge exactly this commit with: board-hc merge {card_id} {head}\n\ncommits:\n{log or '(none)'}\n"
+          f"uncommitted:\n{dirty or '(none)'}\ndiff{' (cut)' if cut else ''}:\n" + "\n".join(lines))
+
+
+def merge_lock():
+    """One merge or push at a time."""
+    store.makedirs(store.DIR)
+    lock = open(os.path.join(store.DIR, "merge.lock"), "w", opener=store.private)
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    return lock
+
+
+def merge_file() -> str:
+    return os.path.join(store.DIR, "merge.json")  # the last merge that passed: {"head", "card", ...}
+
+
+def refuse(key: str, why: str, **more) -> None:
+    out({key: False, "why": why, **more})
+    sys.exit(1)
+
+
+def check_tree(tree: str, before: str, after: str) -> tuple[list[str], list[dict]]:
+    """herdr-app check on every mod the merge changes, and a parse of every JSON file it changes.
+    Symlinks fail: the check would follow them out of the commit."""
+    # No rename detection: a file moved between mods changes both, and both get checked.
+    raw = git(tree, "diff", "--raw", "--no-renames", "-z", before, after).stdout.split("\0")
+    changes = [(meta.split()[1], name) for meta, name in zip(raw[0::2], raw[1::2]) if meta]  # (new mode, path)
+    names = [name for _, name in changes]
+    mods = sorted({n.split("/")[1] for n in names if n.startswith("mods/") and n.count("/") >= 2})
+    links = [{"file": name, "output": "a symlink"} for mode, name in changes if mode == "120000"]
+    if links:
+        return [], links  # before any check runs, so none follows a link out of the commit
+    checked, failures = [], []
+    for mod in mods:
+        folder = os.path.join(tree, "mods", mod)
+        if not os.path.isdir(folder):
+            continue  # the merge removed it
+        r = subprocess.run(["herdr-app", "check", folder], capture_output=True, text=True, timeout=180)
+        checked.append(f"mods/{mod}")
+        if r.returncode != 0:
+            failures.append({"mod": f"mods/{mod}", "output": (r.stdout + r.stderr).strip()[-1500:]})
+    for name in names:
+        path = os.path.join(tree, name)
+        if name.endswith(".json") and os.path.isfile(path):
+            try:
+                with open(path) as f:
+                    json.load(f)
+            except ValueError as e:
+                failures.append({"file": name, "output": f"not valid JSON: {e}"})
+    return checked, failures
+
+
+def ready(card_id: str, before: str | None = None) -> dict:
+    """The card and main as merge needs them, or a refusal. With `before`, main must still be there."""
+    t = code_card(card_id)
+    if os.path.realpath(t["repo"]) != APP or t["base"] != "main":
+        refuse("merged", f"merge takes only cards branched from main in {APP}")
+    if not t.get("done"):
+        refuse("merged", "the card is not done")
+    last = (store.sessions(t) or [{}])[-1]
+    if os.path.realpath(last.get("folder") or "") != os.path.realpath(t["worktree"]):
+        refuse("merged", "the card's latest agent works somewhere else (moved): its branch may be stale")
+    if git(APP, "symbolic-ref", "-q", "--short", "HEAD", check=False).stdout.strip() != "main":
+        refuse("merged", f"{APP} is not on main")
+    if git(APP, "status", "--porcelain", "--untracked-files=no").stdout.strip():
+        refuse("merged", f"{APP} has uncommitted changes")
+    if before and git(APP, "rev-parse", "refs/heads/main").stdout.strip() != before:
+        refuse("merged", "main moved during the check")
+    return t
+
+
+def merge(card_id: str, reviewed: str) -> None:
+    with merge_lock():
+        t = ready(card_id)
+        if t.get("merged"):
+            refuse("merged", f"already merged at {t['merged']}: a follow-up needs a new card")
+        if t["head_sha"] != reviewed:
+            refuse("merged", f"{t['branch']} is at {t['head_sha']}, not the reviewed {reviewed}: diff it again")
+        listed = git(APP, "worktree", "list", "--porcelain").stdout.split("\n\n")
+        if not any(f"worktree {t['worktree']}" in b.splitlines() and f"branch refs/heads/{t['branch']}" in b.splitlines()
+                   for b in listed):
+            refuse("merged", f"{t['worktree']} is not a worktree of {APP} on {t['branch']}")
+        if git(t["worktree"], "status", "--porcelain").stdout.strip():
+            refuse("merged", f"the card's worktree has uncommitted changes ({t['worktree']})")
+        before = git(APP, "rev-parse", "refs/heads/main").stdout.strip()
+        if git(APP, "merge-base", "--is-ancestor", reviewed, before, check=False).returncode == 0:
+            refuse("merged", f"{t['branch']} has nothing that main lacks")
+        # Try it in a scratch worktree, so main never holds a merge that conflicts or fails its check.
+        # Squashed: main (and so origin) gets only the reviewed net change, not every commit the agent
+        # made on the way (one that added a secret and a later one that removed it).
+        trial = tempfile.mkdtemp(prefix="board-merge-")
+        try:
+            git(APP, "worktree", "add", "--detach", trial, before)
+            r = git(trial, "merge", "--squash", "--ff", reviewed, check=False)  # --ff: a merge.ff setting can't refuse it
+            if r.returncode != 0:
+                conflicts = git(trial, "diff", "--name-only", "--diff-filter=U", check=False).stdout.split()
+                refuse("merged", "the merge conflicts" if conflicts else "git merge failed", conflicts=conflicts,
+                       output=(r.stdout + r.stderr).strip()[-1500:])
+            if git(trial, "diff", "--cached", "--quiet", check=False).returncode == 0:
+                refuse("merged", f"{t['branch']} changes nothing that main lacks")
+            subject = " ".join(t["text"].split())
+            subject = subject if len(subject) <= 60 else subject[:59] + "…"
+            git(trial, "commit", "-q", "-m", f"Card {card_id}: {subject}", "-m", f"Squashed from {t['branch']} at {reviewed}.")
+            head = git(trial, "rev-parse", "HEAD").stdout.strip()
+            checked, failures = check_tree(trial, before, head)
+            if failures:
+                refuse("merged", "the check failed", check="failed", checked=checked, failures=failures)
+            # Nothing changed while the check ran: a follow-up reopens the card, the agent may have committed.
+            if ready(card_id, before)["head_sha"] != reviewed:
+                refuse("merged", f"{t['branch']} moved during the check: diff it again")
+            # The receipt goes first: if main then fails to move, it doesn't match main and push refuses.
+            with open(merge_file(), "w", opener=store.private) as f:
+                json.dump({"head": head, "card": card_id, "checked": checked, "at": store.now_ms()}, f)
+            r = git(APP, "merge", "--ff-only", "--no-overwrite-ignore", head, check=False)
+            if r.returncode != 0:
+                refuse("merged", "main moved, or local files (ignored ones too) block it",
+                       output=(r.stdout + r.stderr).strip()[-1500:])
+        finally:
+            try:  # a failed cleanup must not hide whether main moved
+                git(APP, "worktree", "remove", "--force", trial, check=False, timeout=60)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            shutil.rmtree(trial, ignore_errors=True)
+        store.set_fields(card_id, {"merged": head})
+        out({"merged": True, "head": head, "check": "passed", "checked": checked})
+
+
+def push() -> None:
+    with merge_lock():
+        try:
+            with open(merge_file()) as f:
+                passed = json.load(f).get("head")
+        except (OSError, ValueError):
+            passed = None
+        head = git(APP, "rev-parse", "refs/heads/main").stdout.strip()
+        if head != passed:
+            refuse("pushed", "main is not the last merge that passed its check")
+        # The checked commit, to main only, without "+": git refuses anything but a fast-forward.
+        # No tags, no submodules, no hooks (git() turns them off).
+        r = git(APP, "-c", "push.followTags=false", "push", "--no-verify", "--recurse-submodules=no",
+                "origin", f"{passed}:refs/heads/main", check=False)
+        if r.returncode != 0:
+            refuse("pushed", "git push failed", output=(r.stdout + r.stderr).strip()[-1500:])
+        out({"pushed": True, "head": head})
 
 
 def default() -> dict:
@@ -235,7 +496,8 @@ def card_command(rest: list[str]) -> None:
         store.finish(args[0], int(args[2]))
     elif sub == "needs-you" and len(args) == 2:
         card(args[0])
-        store.set_fields(args[0], {"needs": {"reason": " ".join(args[1].split())[:200], "at": int(time.time() * 1000)}})
+        # It also takes the card out of Done (the board shows Done over Needs you): a refused merge reopens it.
+        store.set_fields(args[0], {"needs": {"reason": " ".join(args[1].split())[:200], "at": int(time.time() * 1000)}, "done": None})
     else:
         fail("usage: board-hc card ls | get <card> | note <card> <text> | done <card> --turn <n> | needs-you <card> <reason>")
 
@@ -272,6 +534,12 @@ def main(argv: list[str]) -> None:
         card_command(rest)
     elif command == "new" and rest:
         new(rest[0], rest[1:])
+    elif command == "diff" and len(rest) == 1:
+        diff(rest[0])
+    elif command == "merge" and len(rest) == 2 and re.fullmatch(r"[0-9a-f]{40}", rest[1]):
+        merge(rest[0], rest[1])
+    elif command == "push" and not rest:
+        push()
     elif command == "get" and len(rest) == 1:
         out(card_agent(rest[0]))
     elif command == "read" and (len(rest) == 1 or (len(rest) == 3 and rest[1] == "--lines" and rest[2].isdigit())):

@@ -1,0 +1,473 @@
+"""Tests for board-hc's code-card worktrees, merge and push.
+
+Each test builds a throwaway repo with a local bare origin, and puts fake `hc` and `herdr-app`
+first on PATH, so nothing touches the real app, board or GitHub.
+
+  python3 -I orchestrator/test_board_hc.py
+"""
+
+from __future__ import annotations
+
+import contextlib
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.abspath(__file__))
+_loader = importlib.machinery.SourceFileLoader("board_hc", os.path.join(HERE, "board-hc"))
+_spec = importlib.util.spec_from_loader("board_hc", _loader)
+assert _spec
+bhc = importlib.util.module_from_spec(_spec)
+_loader.exec_module(bhc)
+store = bhc.store
+
+# Fakes: `herdr-app ls` lists one space (on $FAKE/space), `do` starts terminal t1 (or fails when
+# $FAKE/fail-do exists), `check` fails a mod folder holding a BROKEN file or missing main.js. Every call is logged.
+FAKE_HERDR = """#!/usr/bin/env python3
+import json, os, subprocess, sys
+fake = os.environ["FAKE"]
+with open(os.path.join(fake, "calls.jsonl"), "a") as f:
+    f.write(json.dumps(["herdr-app", *sys.argv[1:]]) + "\\n")
+cmd = sys.argv[1]
+if cmd == "ls":
+    folder = open(os.path.join(fake, "space")).read()
+    print(json.dumps({"spaces": [{"id": "s1", "name": "app", "folder": folder, "tabs": []}]}))
+elif cmd == "do":
+    if os.path.exists(os.path.join(fake, "fail-do")):
+        print(json.dumps({"error": "boom"})); sys.exit(1)
+    print(json.dumps({"terminal": "t1", "space": "s2"}))
+elif cmd == "check":
+    during = os.path.join(fake, "commit-during-check")
+    if os.path.exists(during):
+        tree = open(during).read()
+        open(os.path.join(tree, "late.txt"), "w").write("late")
+        subprocess.run(["git", "-C", tree, "add", "-f", "late.txt"], check=True)
+        subprocess.run(["git", "-C", tree, "-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-q", "-m", "late"], check=True)
+    if os.path.exists(os.path.join(sys.argv[2], "BROKEN")) or not os.path.exists(os.path.join(sys.argv[2], "main.js")):
+        print("check failed: " + sys.argv[2]); sys.exit(1)
+    print("Check passed: " + sys.argv[2])
+"""
+FAKE_HC = """#!/usr/bin/env python3
+import json, os, sys
+with open(os.path.join(os.environ["FAKE"], "calls.jsonl"), "a") as f:
+    f.write(json.dumps(["hc", *sys.argv[1:]]) + "\\n")
+if sys.argv[1] == "ls":
+    print(json.dumps({"terminals": []}))
+"""
+
+
+def run(cwd: str, *args: str) -> str:
+    return subprocess.run(["git", "-C", cwd, *args], check=True, capture_output=True, text=True).stdout.strip()
+
+
+def write(path: str, text: str) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(text)
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="board-hc-test-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.fake = os.path.join(self.tmp, "fake")
+        bin_ = os.path.join(self.tmp, "bin")
+        for name, body in (("herdr-app", FAKE_HERDR), ("hc", FAKE_HC)):
+            write(os.path.join(bin_, name), body)
+            os.chmod(os.path.join(bin_, name), 0o755)
+        env = {"FAKE": self.fake, "PATH": bin_ + os.pathsep + os.environ["PATH"],
+               "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+        for k, v in env.items():
+            self.addCleanup(os.environ.__setitem__, k, os.environ[k]) if k in os.environ else self.addCleanup(os.environ.pop, k, None)
+            os.environ[k] = v
+
+        self.origin = os.path.join(self.tmp, "origin.git")
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", self.origin], check=True)
+        self.app = os.path.join(self.tmp, "herdr-app")
+        subprocess.run(["git", "init", "-q", "-b", "main", self.app], check=True)
+        run(self.app, "config", "user.name", "Test")
+        run(self.app, "config", "user.email", "test@example.com")
+        write(os.path.join(self.app, "mods/my-good/main.js"), "export const a = 1;\n")
+        write(os.path.join(self.app, "mods/my-good/util.js"), "export const u = 1;\n")
+        write(os.path.join(self.app, ".gitignore"), "/data/\n")
+        write(os.path.join(self.app, "keys.json"), "{}\n")
+        run(self.app, "add", ".")
+        run(self.app, "commit", "-q", "-m", "start")
+        run(self.app, "remote", "add", "origin", self.origin)
+        run(self.app, "push", "-q", "origin", "main")
+        write(os.path.join(self.fake, "space"), self.app)
+
+        for name, value in (("APP", self.app), ("WORKTREES", os.path.join(self.tmp, "worktrees"))):
+            self.addCleanup(setattr, bhc, name, getattr(bhc, name))
+            setattr(bhc, name, value)
+        data = os.path.join(self.tmp, "data")
+        research = os.path.join(self.tmp, "research")
+        os.makedirs(research)
+        paths = {"DIR": data, "FILE": os.path.join(data, "tasks.json"), "THREADS": os.path.join(data, "threads"),
+                 "MEMORY": os.path.join(data, "memory.jsonl"), "EXAMPLES": os.path.join(data, "examples.jsonl"),
+                 "SETTINGS": os.path.join(data, "settings.json")}
+        for name, value in paths.items():
+            self.addCleanup(setattr, store, name, getattr(store, name))
+            setattr(store, name, value)
+        store.makedirs(data)
+        write(paths["SETTINGS"], json.dumps({"default_folder": research}))
+        self.research = research
+        store.mutate(lambda tasks: tasks.append({"id": "c1", "text": "Make my-good return 2", "created": 1}))
+
+    # helpers
+    def call(self, fn, *args) -> tuple[int, str]:
+        buf = io.StringIO()
+        code = 0
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
+            try:
+                fn(*args)
+            except SystemExit as e:
+                code = e.code if isinstance(e.code, int) else 1
+        return code, buf.getvalue()
+
+    def task(self) -> dict:
+        return store.find(store.read(), "c1")
+
+    def calls(self) -> list[list[str]]:
+        try:
+            with open(os.path.join(self.fake, "calls.jsonl")) as f:
+                return [json.loads(line) for line in f]
+        except FileNotFoundError:
+            return []
+
+    def head(self, ref: str = "main", repo: str | None = None) -> str:
+        return run(repo or self.app, "rev-parse", ref)
+
+    def start(self) -> str:
+        code, _ = self.call(bhc.new, "c1", ["--space", "s1"])
+        self.assertEqual(code, 0)
+        return self.task()["worktree"]
+
+    def commit_in(self, tree: str, path: str, text: str, message: str = "change") -> None:
+        write(os.path.join(tree, path), text)
+        run(tree, "add", "-A", "-f", path)
+        run(tree, "-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-q", "-m", message)
+
+    def done(self) -> None:
+        store.set_fields("c1", {"done": 1})
+
+    def merge(self, sha: str | None = None) -> tuple[int, dict]:
+        code, text = self.call(bhc.merge, "c1", sha or self.head("board/c1"))
+        return code, json.loads(text)
+
+    def worktrees(self) -> int:
+        return run(self.app, "worktree", "list", "--porcelain").count("worktree ")
+
+
+class New(Base):
+    def test_code_card_gets_its_own_worktree_and_branch(self):
+        tree = self.start()
+        t = self.task()
+        self.assertEqual(t["branch"], "board/c1")
+        self.assertEqual(t["base"], "main")
+        self.assertEqual(t["repo"], self.app)
+        self.assertEqual(tree, os.path.join(self.tmp, "worktrees", "herdr-app", "board-c1"))
+        self.assertEqual(run(tree, "symbolic-ref", "--short", "HEAD"), "board/c1")
+        do = next(c for c in self.calls() if c[:2] == ["herdr-app", "do"])
+        self.assertEqual(do[2], "space.new")  # a space of its own, though routed to space s1
+        args = json.loads(do[3])
+        self.assertEqual(args["folder"], tree)
+        self.assertIn(f"Work in the git worktree {tree}, on branch board/c1", args["task"])
+        self.assertEqual(t["sessions"][-1]["folder"], tree)
+
+    def test_card_outside_a_repo_gets_no_worktree(self):
+        write(os.path.join(self.fake, "space"), self.research)
+        self.call(bhc.new, "c1", ["--space", "s1"])
+        self.assertNotIn("branch", self.task())
+        do = next(c for c in self.calls() if c[:2] == ["herdr-app", "do"])
+        self.assertEqual(do[2], "tab.new")
+
+    def test_default_folder_gets_no_worktree_even_in_a_repo(self):
+        write(store.SETTINGS, json.dumps({"default_folder": self.app}))
+        self.call(bhc.new, "c1", ["--space", "s1"])
+        self.assertNotIn("branch", self.task())
+
+    def test_failed_launch_removes_worktree_and_branch(self):
+        write(os.path.join(self.fake, "fail-do"), "")
+        code, _ = self.call(bhc.new, "c1", ["--space", "s1"])
+        self.assertNotEqual(code, 0)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "worktrees", "herdr-app", "board-c1")))
+        self.assertEqual(run(self.app, "branch", "--list", "board/c1"), "")
+        self.assertNotIn("branch", self.task())
+        self.assertEqual(self.worktrees(), 1)
+
+
+class Merge(Base):
+    def test_merges_a_checked_branch_into_main(self):
+        tree = self.start()
+        self.commit_in(tree, "mods/my-good/main.js", "export const a = 2;\n")
+        self.done()
+        before = self.head()
+        code, res = self.merge()
+        self.assertEqual(code, 0, res)
+        self.assertTrue(res["merged"])
+        self.assertEqual(res["checked"], ["mods/my-good"])
+        self.assertEqual(self.head(), res["head"])
+        self.assertEqual(run(self.app, "rev-list", "--parents", "-n1", "main").split(), [res["head"], before])  # squashed
+        self.assertEqual(run(self.app, "rev-parse", "main^{tree}"), run(self.app, "rev-parse", "board/c1^{tree}"))
+        self.assertEqual(run(self.app, "log", "-1", "--format=%s"), "Card c1: Make my-good return 2")
+        checks = [c for c in self.calls() if c[:2] == ["herdr-app", "check"]]
+        self.assertEqual(len(checks), 1)
+        self.assertNotEqual(os.path.dirname(os.path.dirname(checks[0][2])), self.app)  # checked in the scratch worktree
+        self.assertEqual(self.task()["merged"], res["head"])
+        self.assertEqual(self.worktrees(), 2)  # main and the card's: the scratch one is gone
+
+    def assert_refused(self, why: str) -> dict:
+        before = self.head()
+        code, res = self.merge()
+        self.assertEqual(code, 1, res)
+        self.assertFalse(res["merged"])
+        self.assertIn(why, res["why"])
+        self.assertEqual(self.head(), before)
+        self.assertEqual(self.worktrees(), 2)
+        self.assertFalse(os.path.exists(store.DIR + "/merge.json"))
+        return res
+
+    def test_conflict_leaves_main(self):
+        tree = self.start()
+        self.commit_in(tree, "mods/my-good/main.js", "export const a = 2;\n")
+        self.commit_in(self.app, "mods/my-good/main.js", "export const a = 3;\n")
+        self.done()
+        res = self.assert_refused("conflicts")
+        self.assertEqual(res["conflicts"], ["mods/my-good/main.js"])
+
+    def test_failed_check_leaves_main(self):
+        tree = self.start()
+        self.commit_in(tree, "mods/my-good/BROKEN", "x\n")
+        self.done()
+        res = self.assert_refused("check failed")
+        self.assertEqual(res["failures"][0]["mod"], "mods/my-good")
+
+    def test_invalid_json_leaves_main(self):
+        tree = self.start()
+        self.commit_in(tree, "keys.json", "{oops\n")
+        self.done()
+        self.assertEqual(self.assert_refused("check failed")["failures"][0]["file"], "keys.json")
+
+    def test_refuses_card_that_is_not_done(self):
+        tree = self.start()
+        self.commit_in(tree, "mods/my-good/main.js", "export const a = 2;\n")
+        self.assert_refused("not done")
+
+    def test_refuses_uncommitted_main(self):
+        tree = self.start()
+        self.commit_in(tree, "mods/my-good/main.js", "export const a = 2;\n")
+        self.done()
+        write(os.path.join(self.app, "keys.json"), '{"a": 1}\n')
+        self.assert_refused("uncommitted changes")
+
+    def test_refuses_uncommitted_card_worktree(self):
+        tree = self.start()
+        self.commit_in(tree, "mods/my-good/main.js", "export const a = 2;\n")
+        write(os.path.join(tree, "mods/my-good/extra.js"), "x\n")
+        self.done()
+        self.assert_refused("worktree has uncommitted")
+
+    def test_refuses_main_on_another_branch(self):
+        tree = self.start()
+        self.commit_in(tree, "mods/my-good/main.js", "export const a = 2;\n")
+        self.done()
+        run(self.app, "checkout", "-q", "-b", "other")
+        code, res = self.merge()
+        self.assertEqual(code, 1)
+        self.assertIn("not on main", res["why"])
+
+    def test_refuses_card_from_another_repo(self):
+        self.start()
+        self.done()
+        other = os.path.join(self.tmp, "other")
+        subprocess.run(["git", "clone", "-q", self.app, other], check=True)
+        run(other, "branch", "board/c1")
+        store.set_fields("c1", {"repo": other})
+        self.assert_refused("only cards branched from main")
+
+    def test_refuses_empty_branch(self):
+        self.start()
+        self.done()
+        self.assert_refused("nothing that main lacks")
+
+    def test_card_without_branch_fails(self):
+        code, _ = self.call(bhc.merge, "c1", "0" * 40)
+        self.assertEqual(code, 2)
+
+    def test_refuses_a_branch_that_moved_after_review(self):
+        tree = self.start()
+        self.commit_in(tree, "mods/my-good/main.js", "export const a = 2;\n")
+        reviewed = self.head("board/c1")
+        self.commit_in(tree, "mods/my-good/main.js", "export const a = 666;\n")
+        self.done()
+        before = self.head()
+        code, res = self.merge(reviewed)
+        self.assertEqual(code, 1)
+        self.assertIn("not the reviewed", res["why"])
+        self.assertEqual(self.head(), before)
+
+    def test_refuses_a_stored_branch_that_is_not_the_cards(self):
+        self.start()
+        self.done()
+        store.set_fields("c1", {"branch": "main"})
+        code, _ = self.call(bhc.merge, "c1", self.head())
+        self.assertEqual(code, 2)
+
+    def test_refuses_an_option_as_base(self):
+        self.start()
+        store.set_fields("c1", {"base": "--output=/tmp/x"})
+        code, _ = self.call(bhc.diff, "c1")
+        self.assertEqual(code, 2)
+
+    def test_refuses_a_moved_card(self):
+        tree = self.start()
+        self.commit_in(tree, "mods/my-good/main.js", "export const a = 2;\n")
+        self.done()
+        store.add_session("c1", {"terminal": "t2", "folder": self.research})
+        self.done()
+        self.assert_refused("works somewhere else")
+
+    def test_a_file_moved_between_mods_checks_both(self):
+        tree = self.start()
+        os.makedirs(os.path.join(tree, "mods/my-other"))
+        run(tree, "mv", "mods/my-good/main.js", "mods/my-other/main.js")
+        run(tree, "-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-q", "-m", "move")
+        self.done()
+        res = self.assert_refused("check failed")
+        self.assertEqual(res["checked"], ["mods/my-good", "mods/my-other"])
+
+    def test_refuses_a_branch_that_moved_during_the_check(self):
+        tree = self.start()
+        self.commit_in(tree, "mods/my-good/main.js", "export const a = 2;\n")
+        self.done()
+        write(os.path.join(self.fake, "commit-during-check"), tree)
+        self.assert_refused("moved during the check")
+
+    def test_refuses_a_card_already_merged(self):
+        tree = self.start()
+        self.commit_in(tree, "mods/my-good/main.js", "export const a = 2;\n")
+        self.done()
+        self.assertEqual(self.merge()[0], 0)
+        self.commit_in(tree, "mods/my-good/main.js", "export const a = 3;\n")
+        before = self.head()
+        code, res = self.merge()
+        self.assertEqual(code, 1)
+        self.assertIn("already merged", res["why"])
+        self.assertEqual(self.head(), before)
+
+    def test_squash_ignores_merge_ff_false(self):
+        run(self.app, "config", "merge.ff", "false")
+        tree = self.start()
+        self.commit_in(tree, "mods/my-good/main.js", "export const a = 2;\n")
+        self.done()
+        code, res = self.merge()
+        self.assertEqual(code, 0, res)
+
+    def test_refuses_a_symlink(self):
+        tree = self.start()
+        os.symlink("/etc/hosts", os.path.join(tree, "mods/my-good/hosts.json"))
+        run(tree, "add", "-f", "mods/my-good/hosts.json")
+        run(tree, "-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-q", "-m", "link")
+        self.done()
+        res = self.assert_refused("check failed")
+        self.assertEqual(res["failures"], [{"file": "mods/my-good/hosts.json", "output": "a symlink"}])
+        self.assertFalse([c for c in self.calls() if c[:2] == ["herdr-app", "check"]])  # no check ran
+
+    def test_squash_leaves_out_history_the_net_change_lacks(self):
+        tree = self.start()
+        self.commit_in(tree, "secret.txt", "token\n")
+        secret = self.head("board/c1")
+        run(tree, "rm", "-q", "secret.txt")
+        self.commit_in(tree, "mods/my-good/main.js", "export const a = 2;\n")
+        self.done()
+        code, res = self.merge()
+        self.assertEqual(code, 0, res)
+        self.assertNotIn(secret, run(self.app, "rev-list", "main").split())
+
+    def test_never_overwrites_an_ignored_file(self):
+        tree = self.start()
+        write(os.path.join(self.app, "data/board.txt"), "the board\n")
+        self.commit_in(tree, "data/board.txt", "replaced\n")  # force-added past .gitignore below
+        self.done()
+        before = self.head()
+        code, res = self.merge()
+        self.assertEqual(code, 1, res)
+        self.assertEqual(self.head(), before)
+        with open(os.path.join(self.app, "data/board.txt")) as f:
+            self.assertEqual(f.read(), "the board\n")
+        code, _ = self.call(bhc.push)  # the receipt is for a commit main never reached
+        self.assertEqual(code, 1)
+
+
+class Push(Base):
+    def merged(self) -> str:
+        tree = self.start()
+        self.commit_in(tree, "mods/my-good/main.js", "export const a = 2;\n")
+        self.done()
+        code, res = self.merge()
+        self.assertEqual(code, 0, res)
+        return res["head"]
+
+    def test_pushes_main_after_a_passing_merge(self):
+        head = self.merged()
+        code, text = self.call(bhc.push)
+        self.assertEqual(code, 0, text)
+        self.assertEqual(json.loads(text), {"pushed": True, "head": head})
+        self.assertEqual(self.head("main", self.origin), head)
+        self.assertEqual(run(self.origin, "for-each-ref", "--format=%(refname)"), "refs/heads/main")  # no card branch
+
+    def test_refuses_without_a_merge(self):
+        code, text = self.call(bhc.push)
+        self.assertEqual(code, 1)
+        self.assertFalse(json.loads(text)["pushed"])
+
+    def test_refuses_when_main_moved_after_the_merge(self):
+        self.merged()
+        self.commit_in(self.app, "keys.json", '{"b": 1}\n')
+        origin = self.head("main", self.origin)
+        code, text = self.call(bhc.push)
+        self.assertEqual(code, 1)
+        self.assertIn("not the last merge", json.loads(text)["why"])
+        self.assertEqual(self.head("main", self.origin), origin)
+
+    def test_pushes_no_tags_even_with_follow_tags(self):
+        head = self.merged()
+        run(self.app, "config", "push.followTags", "true")
+        run(self.app, "-c", "user.name=T", "-c", "user.email=t@example.com", "tag", "-a", "v1", "-m", "v1", head)
+        code, text = self.call(bhc.push)
+        self.assertEqual(code, 0, text)
+        self.assertEqual(run(self.origin, "for-each-ref", "--format=%(refname)"), "refs/heads/main")
+
+    def test_never_forces(self):
+        self.merged()
+        other = os.path.join(self.tmp, "other")
+        subprocess.run(["git", "clone", "-q", self.origin, other], check=True)
+        self.commit_in(other, "keys.json", '{"c": 1}\n')
+        run(other, "push", "-q", "origin", "main")
+        origin = self.head("main", self.origin)
+        code, text = self.call(bhc.push)
+        self.assertEqual(code, 1)
+        self.assertIn("git push failed", json.loads(text)["why"])
+        self.assertEqual(self.head("main", self.origin), origin)
+
+
+class NeedsYou(Base):
+    def test_takes_a_done_card_out_of_done(self):
+        self.done()
+        self.call(bhc.card_command, ["needs-you", "c1", "merge refused"])
+        t = self.task()
+        self.assertNotIn("done", t)
+        self.assertEqual(t["needs"]["reason"], "merge refused")
+
+
+if __name__ == "__main__":
+    unittest.main()

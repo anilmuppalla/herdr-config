@@ -6,7 +6,7 @@
 set -eu
 here=${0:A:h}
 dir=$HOME/.claude/herdr-side/global
-mkdir -p "$dir"
+mkdir -p "$dir" "$HOME/.herdr/worktrees"  # code cards' worktrees, read to check their work
 [[ -L $dir/.claude/settings.json ]] && rm "$dir/.claude/settings.json"  # the old symlink; --settings passes it now
 cd "$dir"
 # board-hc is its only way to other terminals and the board. --restricted ignores the user's
@@ -17,7 +17,7 @@ cd "$dir"
 # or claude.ai connectors.
 export PATH="$here:$PATH"
 args=(--model claude-fable-5-2 --effort medium --restricted --settings "$here/settings.json" --permission-mode dontAsk
-  --tools Bash,Read,Grep,Glob --strict-mcp-config --add-dir "$HOME/Code" --add-dir "${here:h}" --append-system-prompt "$(<"$here/prompt.md")")
+  --tools Bash,Read,Grep,Glob --strict-mcp-config --add-dir "$HOME/Code" --add-dir "$HOME/.herdr/worktrees" --add-dir "${here:h}" --append-system-prompt "$(<"$here/prompt.md")")
 # Resume the saved session until session.py says to start fresh (context limit or a day
 # old); a fresh one gets the open cards from the board files as its first message.
 # Exiting Claude (/exit, exit code 0) clears it: a fresh session starts in the same
