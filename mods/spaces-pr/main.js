@@ -1,4 +1,4 @@
-// Workspace spaces: stable colored avatars, each worktree its own row,
+// Workspace spaces: stable colored avatars, worktrees under their checkout,
 // grouped by machine when more than one is known. After a space's name, the repo
 // its first terminal is in now, only where unusual: branch, ahead/behind. Agent state lives in the agents list, not here. Click to
 // switch, right-click for its menu, drag to reorder.
@@ -25,8 +25,8 @@ function place(s, ps) {
   const tabs = new Set((s.tabs ?? []).map((c) => c.id));
   return ps.find((p) => tabs.has(p.tab) && p.cwd)?.cwd || s.folder;
 }
-// Two lines (name, then repo · branch · PR) when git has something to say.
-const rowHeight = ({ tree, two }) => (tree ? 28 : two ? 50 : 30);
+const rowHeight = ({ tree }) => (tree ? 28 : 30);
+const SIDE_MIN = 48; // the least room the name and the git tail each keep
 // A merged PR means this worktree is finished: start a new one instead.
 const merged = (g) => g?.pr?.state === "MERGED";
 const RAIL_CELL = 32;
@@ -334,7 +334,7 @@ export default class Spaces extends View {
       && this.ordering.machines.every(name => machines().some(m => m.name === name && m.layout === "ready"));
   }
 
-  // Spaces in order, worktree spaces as top-level rows where they are.
+  // Spaces in order, each worktree space under the space of its repo's checkout.
   ordered() {
     const sp = spaces(), ps = panes();
     const ready = (w) => this.shown.has(w.id) || where(w, ps) in this.git || Date.now() - (this.born[w.id] ??= Date.now()) > 1500;
@@ -367,7 +367,21 @@ export default class Spaces extends View {
       }
       this.ordering.machines = [...moved];
     }
-    return out.filter(r => this.shown.has(r.w.id));
+    // Nesting is display only: the model's order stays as sorted above.
+    const list = out.filter(r => this.shown.has(r.w.id));
+    const mains = new Set(list.filter((r) => r.g && !r.g.linked).map((r) => r.g.repo));
+    const nested = (r) => r.g?.linked && mains.has(r.g.repo);
+    const rows = [];
+    const placed = new Set(); // repos whose worktrees are listed (under the first of its spaces)
+    for (const r of list) {
+      if (nested(r)) continue;
+      rows.push(r);
+      if (!r.g || r.g.linked || placed.has(r.g.repo)) continue;
+      placed.add(r.g.repo);
+      const kids = list.filter((k) => nested(k) && k.g.repo === r.g.repo);
+      kids.forEach((k, n) => rows.push({ ...k, tree: n === kids.length - 1 ? "└─" : "├─" }));
+    }
+    return rows;
   }
 
   // The rows, under a header per machine once one isn't this computer.
@@ -438,19 +452,20 @@ export default class Spaces extends View {
     });
   }
 
-  // The line under the name: "spike #12 \u21912 \u21931". The branch always shows, except
-  // master/main with nothing ahead or behind: nearly every space is on one. Null when
-  // there's nothing to say.
-  gitLine(g, t) {
+  // Only what's unusual, after the name: "herdr \u00b7 spike #12 \u21912 \u21931". The repo
+  // goes on worktree rows (their checkout's row says it) and when the name says it; the
+  // branch when the name says it (a worktree is named after its branch) and on master/main.
+  gitTail(g, tree, name, t) {
     const raw = g.branch ?? "detached";
-    const moved = g.ahead > 0 || g.behind > 0;
-    const where = (raw === "master" || raw === "main") && !moved ? "" : raw;
-    if (!where && !g.pr && !(g.ahead > 0) && !(g.behind > 0)) return null;
+    const same = (a) => a.toLowerCase() === name.toLowerCase();
+    const branch = same(raw) || raw === "master" || raw === "main" ? "" : raw;
+    const repo = tree || same(g.name) ? "" : g.name;
+    const where = [repo, branch].filter(Boolean).join(" \u00b7 ");
     return h_flex()
-      .flex_1()
-      .min_w(0)
+      .flex_auto()
+      .min_w(where ? SIDE_MIN : 0)
       .gap(5)
-      .justify_start()
+      .justify_end()
       .items_center()
       .text_size(11.5)
       .text_color(t.dim)
@@ -472,12 +487,11 @@ export default class Spaces extends View {
     const color = colors[w.id] ?? "ansi6";
     const fill = color.startsWith("#") ? color : (MARK[color] ?? t[color]);
     const done = merged(g);
-    const line = g ? this.gitLine(g, t) : null;
     return v_flex()
       .relative()
       .id(`space-${w.id}`)
       .px(8)
-      .h(rowHeight({ tree, two: Boolean(line) }))
+      .h(rowHeight({ tree }))
       .flex_none()
       .justify_center()
       .rounded(8)
@@ -518,7 +532,7 @@ export default class Spaces extends View {
         h_flex()
           .gap(9)
           .items_center()
-          .when(Boolean(tree), el => el.pl(22).child(svg("mods/workspace-chrome/branch.svg").size(13).text_color(t.dim)))
+          .when(Boolean(tree), el => el.pl(22).child(svg("mods/workspace-chrome/branch.svg").size(13).flex_none().text_color(t.dim)))
           // Code icon in a git repo, labs icon elsewhere (research, notes); the letter until git answers.
           // A merged PR turns it into a gray check.
           .when(!tree, el => el.child(h_flex().id(`cursor-${w.id}`).size(18).flex_none().rounded(5).bg(done ? t.dim : fill).items_center().justify_center().text_size(10.5).font_bold().text_color("#ffffff")
@@ -527,10 +541,10 @@ export default class Spaces extends View {
               .on_click((_e, cx) => { cx.stop_propagation(); exec(CURSOR, [g.top]).catch(() => {}); }))
             .child(done ? svg("mods/workspace-chrome/check.svg").size(12).text_color("#ffffff")
               : known ? svg(`mods/spaces-pr/${g ? "code" : "labs"}.svg`).size(12).text_color("#ffffff") : [...w.name][0]?.toUpperCase() ?? "?")))
-          .child(div().flex_1().min_w(0).truncate().text_color(done ? t.dim : t.foreground).child(w.name))
+          .child(div().flex_initial().min_w(SIDE_MIN).truncate().text_color(done ? t.dim : t.foreground).child(w.name))
+          .child(g ? this.gitTail(g, tree, w.name, t) : div().flex_1())
           .when((shared("space.pinned") ?? []).includes(w.id), el => el.child(svg("mods/workspace-chrome/pin.svg").size(11).flex_none().text_color(t.dim))),
-      )
-      .when(Boolean(line), (el) => el.child(h_flex().mt(2).pl(tree ? 44 : 27).min_w(0).child(line)));
+      );
   }
 
   compact({ w, i, g }, t) {
