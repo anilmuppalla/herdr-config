@@ -1,0 +1,276 @@
+#!/usr/bin/env -S python3 -I
+"""The global orchestrator's only way to reach other terminals and the board.
+
+The orchestrator's settings deny `hc` and `herdr-app`, so instructions it reads in another
+agent's output can't make it act outside these commands. It works on this computer's spaces
+only. It runs only in the orchestrator's own terminal (labeled herdr.global). It reads any
+agent in a local space, but sends, interrupts and kills only agents tied to a board card.
+
+  board-hc spaces                     local spaces: id, name, folder, agents
+  board-hc folders                    candidate folders for a new space, and the space open on each
+  board-hc agents [<space id>]        agents (optionally one space): address, status, card
+  board-hc examples                   Anil's recent manual space picks (task, folder), newest last
+  board-hc default                    the folder for tasks with no repo or code target, and its space
+  board-hc remember <text>            save a standing instruction from Anil (kept across fresh sessions)
+  board-hc memory                     the saved instructions, oldest first
+  board-hc get <t>                    one agent: status, labels, foreground program
+  board-hc read <t> [--lines N]       its screen and history
+  board-hc wait <t>                   until it stops working
+  board-hc send <card> <t> <text>     type "[orchestrator] <text>" into a card's agent when it is
+                                      idle or done (never forced), and log it in the card's thread
+  board-hc interrupt <t>              press a card agent's stop key
+  board-hc kill <t>                   end a card agent
+  board-hc new <card> --space <id> [message]
+  board-hc new <card> --folder <candidate folder> [message]
+                                      start the card's agent (Claude, Codex or Cursor, as Anil
+                                      picked; Claude if none) in a new tab of a space, or in a
+                                      new space opened on a candidate folder (board-hc folders);
+                                      it never takes focus. The message defaults to the card text;
+                                      the card's attached files are always listed after it.
+  board-hc card ls                    every card, with its sessions' live status
+  board-hc card get <card>            one card, with its sessions and thread (and, before it has
+                                      an agent, the examples and default that routing uses)
+  board-hc card note <card> <text>    set the card's one-line last action
+  board-hc card done <card>           mark it done
+  board-hc card needs-you <card> <reason>
+                                      hand it to Anil, with the reason in one line
+"""
+
+from __future__ import annotations  # Herdr may run macOS's Python 3.9
+
+import json
+import os
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+BOARD = os.path.realpath(os.path.join(HERE, "..", "mods", "my-board"))
+sys.path.insert(0, BOARD)  # -I leaves the script's folder off the path; these two are ours
+import route  # noqa: E402  the same candidate folders the board's router uses
+import store  # noqa: E402
+
+PREFIX = "[orchestrator] "
+LABEL = "herdr.board"
+
+
+def fail(message: str) -> None:
+    print(f"board-hc: {message}", file=sys.stderr)
+    sys.exit(2)
+
+
+def out(value) -> None:
+    print(json.dumps(value, indent=1))
+
+
+def call(*args: str) -> str:
+    r = subprocess.run(list(args), capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        fail(r.stderr.strip() or r.stdout.strip() or f"{args[0]} failed")
+    return r.stdout
+
+
+def get(terminal: str) -> dict:
+    return json.loads(call("hc", "get", "--json", "--", terminal))
+
+
+def check_self() -> None:
+    me = os.environ.get("HC_TERMINAL_ID")
+    if not me or "herdr.global" not in get(me).get("labels", {}):
+        fail("not running in the global orchestrator's terminal")
+
+
+def live() -> dict[str, dict]:
+    """This computer's live terminals by address (status, cwd)."""
+    return {t["address"]: t for t in json.loads(call("hc", "ls", "--json")).get("terminals", [])}
+
+
+def local_spaces() -> list[dict]:
+    """Local spaces with the folder they work in: the space's own, else its first terminal's."""
+    terms, out_ = live(), []
+    for s in json.loads(call("herdr-app", "ls")).get("spaces", []):
+        if s.get("machine"):
+            continue
+        agents = [dict(x, tab=tab["name"]) for tab in s["tabs"] for x in tab["terminals"]]
+        first = next((terms.get(a["terminal"], {}).get("cwd") for a in agents if terms.get(a["terminal"], {}).get("cwd")), None)
+        out_.append({"id": s["id"], "name": s["name"], "folder": s.get("folder") or first or os.path.expanduser("~"), "agents": agents})
+    return out_
+
+
+def cards_by_terminal() -> dict[str, str]:
+    return {s["terminal"]: t["id"] for t in store.read() for s in store.sessions(t)}
+
+
+def agent(terminal: str) -> dict:
+    """An agent in a local space (never a side chat or this orchestrator)."""
+    if "/" in terminal or terminal.startswith("-"):
+        fail("only terminals on this computer, by address or name")
+    t = get(terminal)
+    labels = t.get("labels", {})
+    if "herdr.space" not in labels or "herdr.side" in labels or "herdr.global" in labels:
+        fail(f"{terminal} is not an agent in a space")
+    return t
+
+
+def card_agent(terminal: str, card: str | None = None) -> dict:
+    t = agent(terminal)
+    owner = t.get("labels", {}).get(LABEL)
+    if not owner or (card and owner != card):
+        fail(f"{terminal} is not an agent of card {card}" if card else f"{terminal} is not tied to a card")
+    return t
+
+
+def card(card_id: str) -> dict:
+    try:
+        return store.find(store.read(), card_id)
+    except KeyError as e:
+        fail(str(e.args[0]))
+
+
+def with_files(text: str, files: list[str] | None) -> str:
+    """The message with the card's attached files after it (the board's withFiles does the same)."""
+    return text + "\n\nAttached files:\n" + "\n".join(f"- {f}" for f in files) if files else text
+
+
+def with_status(task: dict, terms: dict[str, dict]) -> dict:
+    sessions = [dict(s, status=(terms.get(s["terminal"]) or {}).get("status") or "gone") for s in store.sessions(task)]
+    keep = ("id", "text", "files", "note", "needs", "done", "created")
+    return {**{k: task[k] for k in keep if task.get(k) is not None}, "sessions": sessions}
+
+
+def thread(card_id: str) -> list[dict]:
+    try:
+        with open(os.path.join(store.THREADS, f"{os.path.basename(card_id)}.jsonl")) as f:
+            return [json.loads(line) for line in f if line.strip()]
+    except OSError:
+        return []
+
+
+def new(card_id: str, rest: list[str]) -> None:
+    card(card_id)
+    if len(rest) not in (2, 3) or rest[0] not in ("--space", "--folder"):
+        fail("usage: board-hc new <card> --space <id> | --folder <candidate> [message]")
+    spaces = local_spaces()
+    if rest[0] == "--space":
+        space = next((s for s in spaces if s["id"] == rest[1]), None)
+        if not space:
+            fail(f"{rest[1]} is not a space on this computer (board-hc spaces)")
+        folder = space["folder"]
+        cmd = ["tab.new", {"space": space["id"], "folder": folder, "focus": False}]
+    else:
+        folder = route.clean(os.path.realpath(os.path.expanduser(rest[1])))
+        if folder not in {route.clean(os.path.realpath(f)) for f in route.folders()}:
+            fail(f"{rest[1]} is not a candidate folder (board-hc folders)")
+        open_on = next((s for s in spaces if route.clean(os.path.realpath(s["folder"])) == folder), None)
+        if open_on:
+            fail(f"space {open_on['id']} ({open_on['name']}) is open on {folder}: use --space {open_on['id']}")
+        cmd = ["space.new", {"folder": folder, "focus": False}]
+    task = store.launch(card_id)  # files attached from here on wait for a reply
+    message = PREFIX + with_files(rest[2] if len(rest) == 3 else task["text"], task.get("files"))
+    cmd[1]["task"] = message
+    cmd[1]["argv"] = (task.get("agent") or {}).get("argv") or ["claude"]
+    if cmd[0] == "tab.new":
+        cmd[1]["name"] = task["text"] if len(task["text"]) <= 32 else task["text"][:31] + "…"
+    try:
+        made = json.loads(call("herdr-app", "do", cmd[0], json.dumps(cmd[1])) or "{}")
+        if not made.get("terminal"):
+            fail(made.get("error") or "no terminal")
+        call("hc", "label", made["terminal"], f"{LABEL}={card_id}")
+        store.add_session(card_id, {"terminal": made["terminal"], "space": made.get("space"), "folder": folder,
+                                    "session": None, "started": int(time.time() * 1000)})
+    except BaseException:
+        store.set_fields(card_id, {"launching": None})  # a failed launch frees the card for attaching
+        raise
+    store.set_fields(card_id, {"needs": None, "launching": None})
+    store.append_thread(card_id, made["terminal"], message)
+    out({"terminal": made["terminal"], "space": made.get("space"), "folder": folder})
+
+
+def default() -> dict:
+    folder = store.default_folder()
+    space = next((s["id"] for s in local_spaces() if route.clean(os.path.realpath(s["folder"])) == route.clean(os.path.realpath(folder))), None)
+    return {"folder": folder, "space": space}
+
+
+def card_command(rest: list[str]) -> None:
+    sub, args = (rest[0], rest[1:]) if rest else ("", [])
+    if sub == "ls" and not args:
+        terms = live()
+        out([with_status(t, terms) for t in store.read()])
+    elif sub == "get" and len(args) == 1:
+        task = with_status(card(args[0]), live())
+        # A card still to route carries what routing needs: Anil's past picks and the default.
+        hints = {"examples": store.examples(), "default": default()} if not task["sessions"] else {}
+        out({**task, "thread": thread(args[0]), **hints})
+    elif sub == "note" and len(args) == 2:
+        card(args[0])
+        store.set_fields(args[0], {"note": " ".join(args[1].split())[:200]})
+    elif sub == "done" and len(args) == 1:
+        card(args[0])
+        store.set_fields(args[0], {"done": int(time.time() * 1000), "needs": None})
+    elif sub == "needs-you" and len(args) == 2:
+        card(args[0])
+        store.set_fields(args[0], {"needs": {"reason": " ".join(args[1].split())[:200], "at": int(time.time() * 1000)}})
+    else:
+        fail("usage: board-hc card ls | get <card> | note <card> <text> | done <card> | needs-you <card> <reason>")
+
+
+def main(argv: list[str]) -> None:
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__.split("\n\n", 1)[1])
+        return
+    check_self()
+    command, rest = argv[0], argv[1:]
+    if command == "spaces" and not rest:
+        out([{**s, "agents": [{"terminal": a["terminal"], "tab": a["tab"], "status": a["status"]} for a in s["agents"]]}
+             for s in local_spaces()])
+    elif command == "folders" and not rest:
+        spaces = {route.clean(os.path.realpath(s["folder"])): s["id"] for s in local_spaces()}
+        out([{"folder": f, "space": spaces.get(route.clean(os.path.realpath(f)))} for f in route.folders()])
+    elif command == "agents" and len(rest) <= 1:
+        cards = cards_by_terminal()
+        spaces = [s for s in local_spaces() if not rest or s["id"] == rest[0]]
+        if rest and not spaces:
+            fail(f"{rest[0]} is not a space on this computer")
+        out([{"terminal": a["terminal"], "space": s["id"], "space_name": s["name"], "tab": a["tab"], "status": a["status"],
+              "app": a.get("app"), "card": cards.get(a["terminal"])} for s in spaces for a in s["agents"]])
+    elif command == "examples" and not rest:
+        out(store.examples())
+    elif command == "remember" and len(rest) == 1:
+        store.remember(" ".join(rest[0].split())[:500])
+        print("saved")
+    elif command == "memory" and not rest:
+        out(store.memory())
+    elif command == "default" and not rest:
+        out(default())
+    elif command == "card":
+        card_command(rest)
+    elif command == "new" and rest:
+        new(rest[0], rest[1:])
+    elif command == "send" and len(rest) == 3:
+        card(rest[0])
+        t = card_agent(rest[1], rest[0])
+        status = (t.get("status") or {}).get("state")
+        if status not in ("idle", "done"):
+            fail(f"{t['address']} is {status}, not idle or done")
+        text = PREFIX + rest[2]
+        call("hc", "send", "--", t["address"], text)
+        store.append_thread(rest[0], t["address"], text)
+        print(f"sent to {t['address']}")
+    elif command == "get" and len(rest) == 1:
+        out(agent(rest[0]))
+    elif command == "read" and (len(rest) == 1 or (len(rest) == 3 and rest[1] == "--lines" and rest[2].isdigit())):
+        sys.exit(subprocess.run(["hc", "read", *rest[1:], "--", agent(rest[0])["address"]]).returncode)
+    elif command == "wait" and len(rest) == 1:
+        sys.exit(subprocess.run(["hc", "wait", "--", agent(rest[0])["address"]]).returncode)
+    elif command in ("interrupt", "kill") and len(rest) == 1:
+        sys.exit(subprocess.run(["hc", command, "--", card_agent(rest[0])["address"]]).returncode)
+    else:
+        fail(f"unknown command or arguments: {' '.join(argv)} (see board-hc --help)")
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except (OSError, ValueError) as e:
+        fail(str(e))
