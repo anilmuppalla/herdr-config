@@ -1,11 +1,10 @@
 #!/usr/bin/env -S python3 -I
 """The global orchestrator's only way to reach other terminals and the board.
 
-The orchestrator runs restricted, in dontAsk mode, with only these commands allowed (see
-launch.sh and settings.json), so instructions it reads in another agent's output can't make
-it act outside them. It sends no free text to agents: `new` types only the card's own text
-(and, for a code card, which worktree to work in), and Anil types follow-ups in the agent's
-own tab. It works on this computer's spaces only.
+The orchestrator runs in dontAsk mode with only these commands allowed (see launch.sh and
+settings.json), so instructions it reads in another agent's output can't make it act outside
+them. `send` types only into a card's own latest agent, when it is idle or done, a few times
+per session. It works on this computer's spaces only.
 It reads only agents recorded in a card's sessions.
 
   board-hc spaces                     local spaces: id, name, folder, agents
@@ -18,6 +17,13 @@ It reads only agents recorded in a card's sessions.
   board-hc get <t>                    one card agent: status, labels, foreground program
   board-hc read <t> [--lines N]       its screen and history
   board-hc wait <t>                   until it stops working
+  board-hc send <card> <t> <text>     type "[orchestrator] <text>" into the card's latest agent
+                                      when it is idle or done (never over a prompt), log it in
+                                      the card's thread, and take the card out of Done and
+                                      Needs you; refused after 3 per agent session
+  board-hc split <card> <subtask>...  replace a card that has no agent with 2 to 6 child cards,
+                                      one per subtask (each routed as a new card); the parent
+                                      lists them and is done when they are
   board-hc new <card> --space <id>
   board-hc new <card> --folder <candidate folder>
                                       start the card's agent (Claude, Codex or Cursor, as Anil
@@ -45,7 +51,8 @@ It reads only agents recorded in a card's sessions.
                                       passed its check. Never forces, never pushes another ref.
   board-hc card ls                    every card, with its sessions' live status
   board-hc card get <card>            one card, with its sessions and thread (and, before it has
-                                      an agent, the examples and default that routing uses)
+                                      an agent, the examples and default that routing uses; for
+                                      a split card, its children's status and answers)
   board-hc card note <card> <text>    set the card's one-line last action
   board-hc card done <card> --turn <n>
                                       mark it done, only if nothing was sent to its agents
@@ -78,6 +85,10 @@ APP = os.path.realpath(os.path.join(HERE, ".."))  # the herdr-app repo: the only
 WORKTREES = os.path.expanduser("~/.herdr/worktrees")  # code cards' worktrees (the shipped New worktree's default)
 CARD_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$")  # safe in a branch name and a folder name
 DIFF_LINES = 4000
+TEXT_MAX = 4000  # a follow-up or a subtask
+SEND_MAX = 3  # follow-ups per agent session; past that, the card goes to Anil
+SPLIT_MAX = 6
+ANSWER_CHARS = 1500  # of each child's answer in its parent's card get
 LABEL = "herdr.board"
 # Card agents run without permission prompts: Codex in approve-for-me mode, Cursor in Run Everything.
 NO_PROMPTS = {"codex": "--approve-for-me", "cursor": "--yolo"}
@@ -219,7 +230,8 @@ def with_files(text: str, files: list[str] | None) -> str:
 
 def with_status(task: dict, terms: dict[str, dict]) -> dict:
     sessions = [dict(s, status=(terms.get(s["terminal"]) or {}).get("status") or "gone") for s in store.sessions(task)]
-    keep = ("id", "text", "files", "note", "needs", "done", "created", "repo", "base", "branch", "worktree", "merged")
+    keep = ("id", "text", "files", "note", "needs", "done", "created", "repo", "base", "branch", "worktree", "merged",
+            "parent", "children")
     return {**{k: task[k] for k in keep if task.get(k) is not None}, "turn": task.get("turn") or 0, "sessions": sessions}
 
 
@@ -293,6 +305,72 @@ def new(card_id: str, rest: list[str]) -> None:
     store.release(card_id, token)
     store.append_thread(card_id, made["terminal"], message, advance=False)
     out({"terminal": made["terminal"], "space": made.get("space"), "folder": folder})
+
+
+def send(card_id: str, terminal: str, text: str) -> None:
+    task = card(card_id)
+    t = card_agent(terminal)
+    latest = (store.sessions(task) or [{}])[-1].get("terminal")
+    if t["address"] != latest:
+        fail(f"{terminal} is not card {card_id}'s latest agent")
+    state = (t.get("status") or {}).get("state")
+    if state not in ("idle", "done"):
+        fail(f"{t['address']} is {state}, not idle or done")
+    text = text.strip()
+    if not text or len(text) > TEXT_MAX:
+        fail(f"a follow-up is 1 to {TEXT_MAX} characters")
+    # The session's first message is its launch; the rest from the orchestrator are follow-ups.
+    sent = sum(m.get("from") == "orchestrator" for m in [m for m in thread(card_id) if m.get("terminal") == latest][1:])
+    if sent >= SEND_MAX:
+        fail(f"already sent {sent} follow-ups to {latest}: hand the card to Anil")
+    message = PREFIX + text
+    # The turn moves first, so a finished event from before this can't mark the card done.
+    store.append_thread(card_id, latest, message)
+    store.set_fields(card_id, {"done": None, "needs": None})
+    call("hc", "send", "--", latest, message)
+    out({"sent": True, "terminal": latest})
+
+
+def split(card_id: str, texts: list[str]) -> None:
+    card(card_id)
+    if not CARD_ID.match(card_id):
+        fail(f"{card_id} is not a card id board-hc can name a child after")
+    texts = [x.strip() for x in texts]
+    if not 2 <= len(texts) <= SPLIT_MAX or any(not x or len(x) > TEXT_MAX for x in texts):
+        fail(f"split takes 2 to {SPLIT_MAX} subtasks of 1 to {TEXT_MAX} characters")
+    ids = [f"{card_id}-{i}" for i in range(1, len(texts) + 1)]
+
+    def change(tasks):
+        task = store.find(tasks, card_id)
+        if store.started(task) or task.get("done") or task.get("parent") or task.get("children"):
+            raise ValueError(f"card {card_id} can't be split: it has an agent, is done, or is already part of a split")
+        if any(t.get("id") in ids for t in tasks):
+            raise ValueError(f"a card named {card_id}-<n> already exists")
+        now = store.now_ms()
+        for i, (child, text) in enumerate(zip(ids, texts)):
+            tasks.append({"id": child, "text": text, "sessions": [], "note": None, "created": now + i, "parent": card_id,
+                          **{k: task[k] for k in ("agent", "files") if task.get(k)}})
+        store.merge(task, {"children": ids, "note": f"Split into {len(ids)} cards", "needs": None})
+    try:
+        store.mutate(change)
+    except ValueError as e:
+        fail(str(e))
+    out({"split": True, "children": ids})
+
+
+def children(task: dict, terms: dict[str, dict]) -> list[dict]:
+    tasks = {t.get("id"): t for t in store.read()}
+    rows = []
+    for child in task.get("children") or []:
+        t = tasks.get(child)
+        if not t:
+            rows.append({"id": child, "gone": True})
+            continue
+        answer = (store.sessions(t) or [{}])[-1].get("answer")
+        status = with_status(t, terms)
+        rows.append({**{k: status[k] for k in ("id", "text", "note", "needs", "done", "turn") if status.get(k) is not None},
+                     **({"answer": answer[:ANSWER_CHARS]} if answer else {})})
+    return rows
 
 
 def code_card(card_id: str) -> dict:
@@ -484,10 +562,12 @@ def card_command(rest: list[str]) -> None:
         terms = live()
         out([with_status(t, terms) for t in store.read()])
     elif sub == "get" and len(args) == 1:
-        task = with_status(card(args[0]), live())
+        terms = live()
+        task = with_status(card(args[0]), terms)
         # A card still to route carries what routing needs: Anil's past picks and the default.
-        hints = {"examples": store.examples(), "default": default()} if not task["sessions"] else {}
-        out({**task, "thread": thread(args[0]), **hints})
+        hints = {"examples": store.examples(), "default": default()} if not task["sessions"] and not task.get("children") else {}
+        kids = {"children": children(task, terms)} if task.get("children") else {}
+        out({**task, "thread": thread(args[0]), **hints, **kids})
     elif sub == "note" and len(args) == 2:
         card(args[0])
         store.set_fields(args[0], {"note": " ".join(args[1].split())[:200]})
@@ -534,6 +614,10 @@ def main(argv: list[str]) -> None:
         card_command(rest)
     elif command == "new" and rest:
         new(rest[0], rest[1:])
+    elif command == "send" and len(rest) == 3:
+        send(*rest)
+    elif command == "split" and len(rest) >= 2:
+        split(rest[0], rest[1:])
     elif command == "diff" and len(rest) == 1:
         diff(rest[0])
     elif command == "merge" and len(rest) == 2 and re.fullmatch(r"[0-9a-f]{40}", rest[1]):

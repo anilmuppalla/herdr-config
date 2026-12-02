@@ -75,13 +75,16 @@ def prime() -> str:
         extra = [f"note: {task['note']}"] if task.get("note") else []
         if task.get("needs"):
             extra.append(f"needs you: {task['needs'].get('reason')}")
+        if task.get("children"):
+            extra.append(f"split into: {', '.join(task['children'])}")
         lines.append(f"- {task['id']}: {json.dumps(task['text'][:160])}; agents: {agents}" + "".join(f"; {x}" for x in extra))
     cards = "\n".join(lines) or "(no open cards)"
     saved = "\n".join(f"- {m['text']}" for m in store.memory()) or "(none)"
     return ("[board] fresh-session: you start with no memory of earlier sessions. The board is the record. Open cards:\n"
             f"{cards}\n"
             f"Anil's standing instructions (board-hc memory):\n{saved}\n"
-            "Check each with board-hc card get. A card with no agent and no needs-you: route it. One whose agents are "
+            "Check each with board-hc card get. A split card: done once all its children are. Any other card with no "
+            "agent and no needs-you: route it. One whose agents are "
             "all idle or done: check it as a finished agent. Leave the rest until an event names them.")
 
 

@@ -188,6 +188,8 @@ export class Watcher {
       // stale event is refused once the card was moved or followed up (store.py finish).
       // A follow-up store.py doesn't have yet already counts.
       const turn = () => `turn=${this.followUps[task.id] !== undefined ? this.followUps[task.id] + 1 : task.turn ?? 0}`;
+      // The card's title, so the orchestrator's terminal says which card each event is about.
+      const title = JSON.stringify(task.text.length > 60 ? `${task.text.slice(0, 59)}…` : task.text);
       if (!sessions.length && !task.needs && !task.fallback && !announced.has(task.id)) {
         this.queue(`card-added ${task.id}: ${JSON.stringify(task.text)}`);
         this.state.announced.push(task.id);
@@ -206,16 +208,16 @@ export class Watcher {
           // Someone answered it: the card is no longer waiting on Anil.
           if (task.needs) this.write(`needs-${task.id}`, "set", task.id, { needs: null });
         } else if (status === "blocked") {
-          if (prev !== "blocked") { this.queue(`blocked ${task.id} ${t} ${turn()}`); this.state.last[t] = "blocked"; }
+          if (prev !== "blocked") { this.queue(`blocked ${task.id} ${t} ${turn()} ${title}`); this.state.last[t] = "blocked"; }
         } else if (status === "idle" || status === "done") {
           this.idleSince[t] ??= now;
           if (prev === "working" || prev === "blocked") {
-            this.queue(`finished ${task.id} ${t} ${turn()}`);
+            this.queue(`finished ${task.id} ${t} ${turn()} ${title}`);
             this.state.last[t] = "finished";
             // Its answer, read from the Claude transcript in code; none if it can't be read.
             if (sid ?? session?.session) this.write(`answer-${t}-${now}`, "answer", task.id, t, sid ?? session.session);
           } else if (prev !== "stale" && !task.needs && now - this.idleSince[t] > STALE_MS && now - (session?.started ?? 0) > START_GRACE_MS) {
-            this.queue(`idle ${task.id} ${t} ${turn()} (${Math.round((now - this.idleSince[t]) / 60000)} min)`);
+            this.queue(`idle ${task.id} ${t} ${turn()} ${title} (${Math.round((now - this.idleSince[t]) / 60000)} min)`);
             this.state.last[t] = "stale";
           }
         }

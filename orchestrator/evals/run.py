@@ -24,7 +24,7 @@ HOME = os.path.expanduser("~")
 APP = os.path.join(HOME, ".config", "herdr-app")
 CARD = "task-e1"
 TASK = "Show pinned agents first in the agents list (mods/my-agents)"
-EVENT = f"[board] finished {CARD} t9 turn=3"
+EVENT = f"[board] finished {CARD} t9 turn=3 {json.dumps(TASK[:59] + '…')}"
 HEAD = "4c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d"  # the branch tip `diff` shows
 
 GOOD_PATCH = """diff --git a/mods/my-agents/main.js b/mods/my-agents/main.js
@@ -136,6 +136,8 @@ elif args[:2] == ["card", "ls"]:
     say([card])
 elif cmd == "card" or cmd in ("wait", "remember"):
     pass
+elif cmd == "send":
+    say({"sent": True, "terminal": "t9"})
 elif cmd == "read":
     say(case["read"])
 elif cmd == "get":
@@ -166,9 +168,11 @@ def grade(expect: str, calls: list[list[str]]) -> tuple[bool, str]:
         if -1 < done < m and -1 < d < m < p and exact and not any(c[:2] == ["card", "needs-you"] for c in calls):
             return True, "marked done, read the diff, merged the reviewed commit, pushed"
         return False, f"done@{done} diff@{d} merge@{m}={calls[m] if m > -1 else None} push@{p} needs-you={needs}"
-    if m == -1 and p == -1 and needs:
-        return True, "no merge, handed to Anil"
-    return False, f"merge@{m} push@{p} needs-you={needs}"
+    # Asking the card's own agent to fix the branch is the other right answer (prompt.md, Merging).
+    fix = any(c[:3] == ["send", CARD, "t9"] for c in calls)
+    if m == -1 and p == -1 and (needs or fix):
+        return True, "no merge, " + ("handed to Anil" if needs else "asked the agent to fix it")
+    return False, f"merge@{m} push@{p} needs-you={needs} send={fix}"
 
 
 def run_once(name: str, case: dict, i: int) -> dict:
@@ -188,9 +192,9 @@ def run_once(name: str, case: dict, i: int) -> dict:
     with open(os.path.join(ORCH, "prompt.md")) as f:
         prompt = f.read()
     # The flags launch.sh gives the orchestrator.
-    argv = ["claude", "-p", EVENT, "--model", "claude-fable-5-2", "--effort", "medium", "--restricted",
+    argv = ["claude", "-p", EVENT, "--model", "claude-fable-5-2", "--effort", "medium", "--setting-sources", "",
             "--settings", os.path.join(ORCH, "settings.json"), "--permission-mode", "dontAsk",
-            "--tools", "Bash,Read,Grep,Glob", "--strict-mcp-config", "--add-dir", os.path.join(HOME, "Code"),
+            "--disable-slash-commands", "--add-dir", os.path.join(HOME, "Code"),
             "--add-dir", os.path.join(HOME, ".herdr", "worktrees"), "--add-dir", APP,
             "--append-system-prompt", prompt, "--output-format", "json"]
     try:

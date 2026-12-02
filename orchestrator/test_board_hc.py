@@ -61,6 +61,10 @@ with open(os.path.join(os.environ["FAKE"], "calls.jsonl"), "a") as f:
     f.write(json.dumps(["hc", *sys.argv[1:]]) + "\\n")
 if sys.argv[1] == "ls":
     print(json.dumps({"terminals": []}))
+elif sys.argv[1] == "get":  # a space agent, idle unless $FAKE/state says otherwise
+    state = os.path.join(os.environ["FAKE"], "state")
+    print(json.dumps({"address": sys.argv[-1], "labels": {"herdr.space": "s1"},
+                      "status": {"state": open(state).read() if os.path.exists(state) else "idle"}}))
 """
 
 
@@ -458,6 +462,83 @@ class Push(Base):
         self.assertEqual(code, 1)
         self.assertIn("git push failed", json.loads(text)["why"])
         self.assertEqual(self.head("main", self.origin), origin)
+
+
+class Send(Base):
+    def setUp(self):
+        super().setUp()
+        write(os.path.join(self.fake, "space"), self.research)  # no worktree: send doesn't need one
+        self.assertEqual(self.call(bhc.new, "c1", ["--space", "s1"])[0], 0)
+
+    def send(self, text: str = "Run the tests", terminal: str = "t1") -> int:
+        return self.call(bhc.send, "c1", terminal, text)[0]
+
+    def test_types_into_the_latest_agent_and_logs_it(self):
+        self.done()
+        turn = self.task()["turn"]
+        self.assertEqual(self.send(), 0)
+        self.assertIn(["hc", "send", "--", "t1", "[orchestrator] Run the tests"], self.calls())
+        t = self.task()
+        self.assertEqual(t["turn"], turn + 1)  # a finished event from before can't mark it done
+        self.assertNotIn("done", t)
+        self.assertEqual(bhc.thread("c1")[-1]["text"], "[orchestrator] Run the tests")
+
+    def test_never_types_into_a_working_or_blocked_agent(self):
+        for state in ("working", "blocked"):
+            write(os.path.join(self.fake, "state"), state)
+            self.assertEqual(self.send(), 2)
+        self.assertFalse(any(c[:2] == ["hc", "send"] for c in self.calls()))
+
+    def test_refuses_an_older_session(self):
+        store.add_session("c1", {"terminal": "t2", "folder": self.research, "session": None, "started": 2})
+        self.assertEqual(self.send(terminal="t1"), 2)
+        self.assertEqual(self.send(terminal="t2"), 0)
+
+    def test_refuses_after_three_follow_ups(self):
+        for _ in range(3):
+            self.assertEqual(self.send(), 0)
+        self.assertEqual(self.send(), 2)
+        self.assertEqual(sum(c[:2] == ["hc", "send"] for c in self.calls()), 3)
+
+    def test_refuses_empty_text(self):
+        self.assertEqual(self.send("  "), 2)
+
+
+class Split(Base):
+    def test_makes_child_cards_that_route_as_new(self):
+        store.set_fields("c1", {"agent": {"key": "codex"}, "files": ["/tmp/spec.md"]})
+        code, text = self.call(bhc.split, "c1", ["Do A", "Do B"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(text)["children"], ["c1-1", "c1-2"])
+        tasks = {t["id"]: t for t in store.read()}
+        self.assertEqual(tasks["c1"]["children"], ["c1-1", "c1-2"])
+        for cid, want in (("c1-1", "Do A"), ("c1-2", "Do B")):
+            child = tasks[cid]
+            self.assertEqual((child["text"], child["parent"], child["sessions"]), (want, "c1", []))
+            self.assertEqual((child["agent"], child["files"]), ({"key": "codex"}, ["/tmp/spec.md"]))
+
+    def test_refuses_a_card_with_an_agent(self):
+        store.add_session("c1", {"terminal": "t1", "folder": self.research, "session": None, "started": 1})
+        self.assertEqual(self.call(bhc.split, "c1", ["Do A", "Do B"])[0], 2)
+        self.assertEqual(len(store.read()), 1)
+
+    def test_refuses_one_subtask_and_a_second_split(self):
+        self.assertEqual(self.call(bhc.split, "c1", ["Do A"])[0], 2)
+        self.assertEqual(self.call(bhc.split, "c1", ["Do A", "Do B"])[0], 0)
+        self.assertEqual(self.call(bhc.split, "c1-1", ["Do C", "Do D"])[0], 2)  # no nested splits
+        self.assertEqual(self.call(bhc.split, "c1", ["Do A", "Do B"])[0], 2)
+
+    def test_parent_card_get_shows_children_and_answers(self):
+        self.call(bhc.split, "c1", ["Do A", "Do B"])
+        store.add_session("c1-1", {"terminal": "t1", "folder": self.research, "session": None, "started": 1, "answer": "A is done"})
+        store.set_fields("c1-1", {"done": 5})
+        code, text = self.call(bhc.card_command, ["get", "c1"])
+        self.assertEqual(code, 0)
+        got = json.loads(text)
+        self.assertNotIn("examples", got)  # a split card is never routed
+        kids = {k["id"]: k for k in got["children"]}
+        self.assertEqual((kids["c1-1"]["done"], kids["c1-1"]["answer"]), (5, "A is done"))
+        self.assertNotIn("done", kids["c1-2"])
 
 
 class NeedsYou(Base):
