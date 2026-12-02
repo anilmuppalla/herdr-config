@@ -10,9 +10,9 @@ mkdir -p "$dir" "$HOME/.herdr/worktrees"  # code cards' worktrees, read to check
 [[ -L $dir/.claude/settings.json ]] && rm "$dir/.claude/settings.json"  # the old symlink; --settings passes it now
 cd "$dir"
 # board-hc is its only way to other terminals and the board. --restricted ignores the user's
-# settings (their auto mode, extra folders, allow rules and hooks) and keeps the file tools
+# settings (their theme, auto mode, extra folders, allow rules and hooks) and keeps the file tools
 # to the --add-dir folders; --settings brings back only settings.json (dontAsk: anything not
-# on its allow list is denied, never asked or auto-approved) and the SessionStart hook that
+# on its allow list is denied, never asked or auto-approved), the theme, and the SessionStart hook that
 # saves the session id. --tools and --strict-mcp-config leave Bash and reading, no MCP servers
 # or claude.ai connectors.
 export PATH="$here:$PATH"
