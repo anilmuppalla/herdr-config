@@ -51,7 +51,10 @@ It reads only agents recorded in a card's sessions.
                                       every mod it changes (and every JSON file is parsed); main
                                       moves only if both pass. Refused while main or the card's
                                       worktree has uncommitted changes. "merged": true or false
-                                      and why; exits 1 when not merged.
+                                      and why; exits 1 when not merged. After a merge it removes
+                                      the card's worktree and branch and ends its agent sessions
+                                      (nothing else in their spaces): "cleaned": false and why
+                                      when any of that fails, which doesn't undo the merge.
   board-hc push                       push main to origin, only when main is the last merge that
                                       passed its check. Never forces, never pushes another ref.
   board-hc card ls                    every card, with its sessions' live status
@@ -548,11 +551,37 @@ def ready(card_id: str, before: str | None = None) -> dict:
     return t
 
 
+def clean_up(t: dict) -> dict:
+    """After a merge: remove the card's worktree (clean, so no --force) and branch, then end the
+    card's own agent terminals. Best effort: the merge has already happened."""
+    problems = []
+    r = git(t["repo"], "worktree", "remove", t["worktree"], check=False)
+    if r.returncode == 0:
+        r = git(t["repo"], "branch", "-D", t["branch"], check=False)  # -D: squashed, so git doesn't see it merged
+    if r.returncode != 0:
+        msg = (r.stderr or r.stdout).strip()
+        problems.append(msg.splitlines()[0] if msg else "git failed")
+    ended = []
+    for s in store.sessions(t):
+        try:  # only a live terminal that still carries this card's label: an address could be reused
+            g = subprocess.run(["hc", "get", "--json", "--", s["terminal"]], capture_output=True, text=True, timeout=30)
+            if g.returncode != 0 or json.loads(g.stdout).get("labels", {}).get(LABEL) != t["id"]:
+                continue
+            k = subprocess.run(["hc", "kill", "--", s["terminal"]], capture_output=True, text=True, timeout=30)
+            if k.returncode == 0:
+                ended.append(s["terminal"])
+            else:
+                problems.append(f"couldn't end {s['terminal']}: {(k.stderr or k.stdout).strip()[:200]}")
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            problems.append(f"couldn't end {s['terminal']}: {e}")
+    return {"cleaned": not problems, "ended": ended, **({"why_not_cleaned": problems} if problems else {})}
+
+
 def merge(card_id: str, reviewed: str) -> None:
     with merge_lock():
+        if card(card_id).get("merged"):  # before ready(): cleanup deleted the branch it reads
+            refuse("merged", f"already merged at {card(card_id)['merged']}: a follow-up needs a new card")
         t = ready(card_id)
-        if t.get("merged"):
-            refuse("merged", f"already merged at {t['merged']}: a follow-up needs a new card")
         if t["head_sha"] != reviewed:
             refuse("merged", f"{t['branch']} is at {t['head_sha']}, not the reviewed {reviewed}: diff it again")
         listed = git(APP, "worktree", "list", "--porcelain").stdout.split("\n\n")
@@ -601,7 +630,7 @@ def merge(card_id: str, reviewed: str) -> None:
                 pass
             shutil.rmtree(trial, ignore_errors=True)
         store.set_fields(card_id, {"merged": head})
-        out({"merged": True, "head": head, "check": "passed", "checked": checked})
+        out({"merged": True, "head": head, "check": "passed", "checked": checked, **clean_up(t)})
 
 
 def push() -> None:

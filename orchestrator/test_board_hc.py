@@ -61,9 +61,12 @@ with open(os.path.join(os.environ["FAKE"], "calls.jsonl"), "a") as f:
     f.write(json.dumps(["hc", *sys.argv[1:]]) + "\\n")
 if sys.argv[1] == "ls":
     print(json.dumps({"terminals": []}))
-elif sys.argv[1] == "get":  # a space agent, idle unless $FAKE/state says otherwise
+elif sys.argv[1] == "get":  # a space agent of card c1 (an "other-*" one is c9's), idle unless $FAKE/state says otherwise
+    if os.path.exists(os.path.join(os.environ["FAKE"], "gone-" + sys.argv[-1])):
+        print("no such terminal", file=sys.stderr); sys.exit(1)
     state = os.path.join(os.environ["FAKE"], "state")
-    print(json.dumps({"address": sys.argv[-1], "labels": {"herdr.space": "s1"},
+    board = "c9" if sys.argv[-1].startswith("other") else "c1"
+    print(json.dumps({"address": sys.argv[-1], "labels": {"herdr.space": "s1", "herdr.board": board},
                       "status": {"state": open(state).read() if os.path.exists(state) else "idle"}}))
 """
 
@@ -214,20 +217,53 @@ class Merge(Base):
         tree = self.start()
         self.commit_in(tree, "mods/my-good/main.js", "export const a = 2;\n")
         self.done()
-        before = self.head()
+        before, branch_tree = self.head(), run(self.app, "rev-parse", "board/c1^{tree}")
         code, res = self.merge()
         self.assertEqual(code, 0, res)
         self.assertTrue(res["merged"])
         self.assertEqual(res["checked"], ["mods/my-good"])
         self.assertEqual(self.head(), res["head"])
         self.assertEqual(run(self.app, "rev-list", "--parents", "-n1", "main").split(), [res["head"], before])  # squashed
-        self.assertEqual(run(self.app, "rev-parse", "main^{tree}"), run(self.app, "rev-parse", "board/c1^{tree}"))
+        self.assertEqual(run(self.app, "rev-parse", "main^{tree}"), branch_tree)
         self.assertEqual(run(self.app, "log", "-1", "--format=%s"), "Card c1: Make my-good return 2")
         checks = [c for c in self.calls() if c[:2] == ["herdr-app", "check"]]
         self.assertEqual(len(checks), 1)
         self.assertNotEqual(os.path.dirname(os.path.dirname(checks[0][2])), self.app)  # checked in the scratch worktree
         self.assertEqual(self.task()["merged"], res["head"])
-        self.assertEqual(self.worktrees(), 2)  # main and the card's: the scratch one is gone
+        # Cleaned up: the scratch and the card's worktrees are gone, the branch too, and its agent ended.
+        self.assertTrue(res["cleaned"], res)
+        self.assertEqual(self.worktrees(), 1)
+        self.assertFalse(os.path.exists(tree))
+        self.assertEqual(run(self.app, "branch", "--list", "board/c1"), "")
+        self.assertEqual(res["ended"], ["t1"])
+        self.assertIn(["hc", "kill", "--", "t1"], self.calls())
+
+    def test_cleanup_ends_only_the_cards_live_agents(self):
+        tree = self.start()
+        for terminal in ("other-t2", "t3"):  # another card's agent, and one of this card's that is gone
+            store.add_session("c1", {"terminal": terminal, "space": "s1", "folder": tree, "session": None, "started": 2})
+        write(os.path.join(self.fake, "gone-t3"), "")
+        self.commit_in(tree, "mods/my-good/main.js", "export const a = 2;\n")
+        self.done()
+        code, res = self.merge()
+        self.assertEqual(code, 0, res)
+        self.assertEqual(res["ended"], ["t1"])
+        kills = [c for c in self.calls() if c[:2] == ["hc", "kill"]]
+        self.assertEqual(kills, [["hc", "kill", "--", "t1"]])
+
+    def test_a_worktree_git_wont_remove_is_kept_and_the_merge_stands(self):
+        tree = self.start()
+        self.commit_in(tree, "mods/my-good/main.js", "export const a = 2;\n")
+        self.done()
+        run(self.app, "worktree", "lock", tree)  # remove without --force refuses a locked worktree
+        code, res = self.merge()
+        self.assertEqual(code, 0, res)
+        self.assertTrue(res["merged"])
+        self.assertFalse(res["cleaned"])
+        self.assertTrue(res["why_not_cleaned"])
+        self.assertTrue(os.path.exists(tree))
+        self.assertNotEqual(run(self.app, "branch", "--list", "board/c1"), "")
+        self.assertEqual(res["ended"], ["t1"])  # the agent still ends
 
     def assert_refused(self, why: str) -> dict:
         before = self.head()
@@ -360,10 +396,10 @@ class Merge(Base):
         tree = self.start()
         self.commit_in(tree, "mods/my-good/main.js", "export const a = 2;\n")
         self.done()
+        reviewed = self.head("board/c1")
         self.assertEqual(self.merge()[0], 0)
-        self.commit_in(tree, "mods/my-good/main.js", "export const a = 3;\n")
         before = self.head()
-        code, res = self.merge()
+        code, res = self.merge(reviewed)
         self.assertEqual(code, 1)
         self.assertIn("already merged", res["why"])
         self.assertEqual(self.head(), before)
