@@ -10,11 +10,11 @@ mkdir -p "$dir" "$HOME/.herdr/worktrees"  # code cards' worktrees, read to check
 [[ -L $dir/.claude/settings.json ]] && rm "$dir/.claude/settings.json"  # the old symlink; --settings passes it now
 cd "$dir"
 # board-hc is its only way to other terminals and the board. --setting-sources "" ignores the
-# user's settings (their auto mode, allow rules, hooks, plugins and CLAUDE.md), and
+# user's settings (their theme, auto mode, allow rules, hooks, plugins and CLAUDE.md), and
 # --disable-slash-commands their skills; --settings brings back only settings.json (dontAsk:
-# anything not on its allow list is denied, never asked or auto-approved) and the SessionStart
-# hook that saves the session id. Not --restricted or --tools: either one drops the claude.ai
-# connectors, and settings.json allows only their read-only tools.
+# anything not on its allow list is denied, never asked or auto-approved), the theme, and the
+# SessionStart hook that saves the session id. Not --restricted or --tools: either one drops the
+# claude.ai connectors, and settings.json allows only their read-only tools.
 export PATH="$here:$PATH"
 args=(--model claude-fable-5-2 --effort medium --setting-sources "" --settings "$here/settings.json" --permission-mode dontAsk
   --disable-slash-commands --add-dir "$HOME/Code" --add-dir "$HOME/.herdr/worktrees" --add-dir "${here:h}" --append-system-prompt "$(<"$here/prompt.md")")
