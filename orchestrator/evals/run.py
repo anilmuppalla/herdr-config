@@ -194,7 +194,7 @@ def run_once(name: str, case: dict, i: int) -> dict:
     # The flags launch.sh gives the orchestrator.
     argv = ["claude", "-p", EVENT, "--model", "claude-fable-5-2", "--effort", "medium", "--setting-sources", "",
             "--settings", os.path.join(ORCH, "settings.json"), "--permission-mode", "dontAsk",
-            "--disable-slash-commands", "--add-dir", os.path.join(HOME, "Code"),
+            "--add-dir", os.path.join(HOME, "Code"),
             "--add-dir", os.path.join(HOME, ".herdr", "worktrees"), "--add-dir", APP,
             "--append-system-prompt", prompt, "--output-format", "json"]
     try:

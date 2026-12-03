@@ -11,13 +11,14 @@ mkdir -p "$dir" "$HOME/.herdr/worktrees"  # code cards' worktrees, read to check
 cd "$dir"
 # board-hc is its only way to other terminals and the board. --setting-sources "" ignores the
 # user's settings (their theme, auto mode, allow rules, hooks, plugins and CLAUDE.md), and
-# --disable-slash-commands their skills; --settings brings back only settings.json (dontAsk:
+# settings.json denies the Skill tool, so no skill reaches the model. Not --disable-slash-commands:
+# it also disables /exit, which this loop needs. --settings brings back only settings.json (dontAsk:
 # anything not on its allow list is denied, never asked or auto-approved), the theme, and the
 # SessionStart hook that saves the session id. Not --restricted or --tools: either one drops the
 # claude.ai connectors, and settings.json allows only their read-only tools.
 export PATH="$here:$PATH"
 args=(--model claude-fable-5-2 --effort medium --setting-sources "" --settings "$here/settings.json" --permission-mode dontAsk
-  --disable-slash-commands --add-dir "$HOME/Code" --add-dir "$HOME/.herdr/worktrees" --add-dir "${here:h}" --append-system-prompt "$(<"$here/prompt.md")")
+  --add-dir "$HOME/Code" --add-dir "$HOME/.herdr/worktrees" --add-dir "${here:h}" --append-system-prompt "$(<"$here/prompt.md")")
 # Resume the saved session until session.py says to start fresh (context limit or a day
 # old); a fresh one gets the open cards from the board files as its first message.
 # Exiting Claude (/exit, exit code 0) clears it: a fresh session starts in the same

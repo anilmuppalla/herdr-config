@@ -63,6 +63,7 @@
       "Write",
       "NotebookEdit",
       "Agent",
+      "Skill",
       "WebFetch",
       "WebSearch"
     ]
