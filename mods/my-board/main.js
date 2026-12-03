@@ -11,7 +11,7 @@
 // All writes go through store.py, which board-hc uses too.
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea, Scrollbar, TextView } from "gpui-base";
-import { exec, hc, spaces, panes, terminals, run, theme, home, appHome, notify, readTextFile, checking, props, pickFiles, knownAgents } from "herdr";
+import { exec, hc, spaces, panes, terminals, machines, run, theme, home, appHome, notify, readTextFile, checking, props, pickFiles, knownAgents } from "herdr";
 import { DIR, LABEL, START_GRACE_MS, loadTasks, take, watchBoard, store, sessionsOf, indexTerms, liveTerms, runsAgent, orchestrator, withFiles, attachFiles, detachFile, claimLaunch } from "./common.js";
 import { Watcher } from "./watch.js";
 
@@ -62,6 +62,8 @@ export default class Board extends View {
     this.attach = []; // files for the next new task
     this.claimTimers = new Set(); // expiry times of launch claims a redraw is set for
     this.filter = null; // a SECTIONS id shows only that section; null shows all
+    // When each card entered Needs you, kept across restarts, to list the newest first (sortNeeds).
+    try { this.needsSince = JSON.parse(localStorage.getItem("needsSince") ?? "{}"); } catch { this.needsSince = {}; }
     this.agent = "claude"; // the agent the next new task starts
     this.agents = { ...FALLBACK }; // knownAgents() by key: name, icon, run, installed
     // Grows as you type; Shift+Enter adds a line, Enter adds the task.
@@ -441,6 +443,29 @@ export default class Board extends View {
         .when(this.picking === task.id, (el) => el.child(this.picker(task, t))));
   }
 
+  // A card's stamp is { at, from, left }: `from` is the needs.at it was stamped against. A new
+  // needs.at restamps it; a card that left and came back without one is stamped now (its old
+  // needs.at may not be cleared yet). Waits for the local layout: before it, a blocked card's
+  // terminal may not be listed, and the card would look like it left.
+  sortNeeds(needs) {
+    if (!this.loaded || machines().find((m) => m.name === null)?.layout !== "ready") return;
+    const now = Date.now(), inNeeds = new Set(needs.map(([task]) => task.id)), ids = new Set(this.tasks.map((x) => x.id));
+    for (const [id, s] of Object.entries(this.needsSince)) {
+      if (!ids.has(id)) { delete this.needsSince[id]; this.needsUnsaved = true; }
+      else if (!inNeeds.has(id) && !s.left) { s.left = true; this.needsUnsaved = true; }
+    }
+    for (const [task] of needs) {
+      const s = this.needsSince[task.id], from = task.needs?.at ?? null;
+      if (s && !s.left && s.from === from) continue;
+      const at = from !== null && from !== s?.from ? from : !s || s.left ? now : s.at;
+      this.needsSince[task.id] = { at, from };
+      this.needsUnsaved = true;
+    }
+    needs.sort(([a], [b]) => this.needsSince[b.id].at - this.needsSince[a.id].at);
+    if (!this.needsUnsaved) return;
+    try { localStorage.setItem("needsSince", JSON.stringify(this.needsSince)); this.needsUnsaved = false; } catch {}
+  }
+
   render() {
     const t = theme();
     if (this.part === "watch") { this.watcher.observe(); return ""; }
@@ -458,6 +483,7 @@ export default class Board extends View {
       groups[this.sectionOf(task, terms)].push([task, terms]);
     }
     groups.done.reverse(); // newest done first
+    this.sortNeeds(groups.needs);
     const orch = orchestrator(all);
     const stuck = orch && this.health?.terminal === orch.address && this.health.state === "needs-you";
     if (!this.tasks.length) this.filter = null; // an empty board shows only its own message
