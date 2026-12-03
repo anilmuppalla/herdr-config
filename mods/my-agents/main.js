@@ -392,6 +392,8 @@ export default class Agents extends View {
     // On the rail: the color of the space's tile in the spaces rail.
     const tiles = collapsed ? shared("space.colors") ?? {} : {};
     const railColor = (id) => { const c = tiles[id] ?? "ansi6"; return c.startsWith("#") ? c : (MARK[c] ?? t[c] ?? t.dim); };
+    // Below 62 px the usual spacing leaves no room for a two-digit number.
+    const tight = collapsed && find(layout(), "sidebar")?.size?.px < 62;
 
     const row = (a, i, subs = []) => {
       const pic = icon(a.program, 16, t.foreground);
@@ -402,16 +404,16 @@ export default class Agents extends View {
         return h_flex()
           .id(`ag-${a.address}`)
           .h(26)
-          .px(8)
+          .px(tight ? 2 : 8)
           .flex_none()
           .items_center()
-          .gap(4)
+          .gap(tight ? 2 : 4)
           .hover((s) => s.bg(t.hover))
           .on_click(() => run("pane.focus", { pane: a.pane }))
           .on_mouse_down("right", this.rightClick(a))
           .tooltip(a.space_name)
           .child(div().size(8).flex_none().rounded(2).bg(railColor(a.space)))
-          .child(div().flex_1().min_w(0).whitespace_nowrap().text_right().text_color(t.muted).child(String(i + 1)))
+          .child(div().flex_1().min_w(0).whitespace_nowrap().text_right().when(tight, (el) => el.text_size(11)).text_color(t.muted).child(String(i + 1)))
           .child(h_flex().w(14).flex_none().items_center().justify_center().child(this.status(t, a, true)));
       }
       const when = this.since(a);
