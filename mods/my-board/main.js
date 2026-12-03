@@ -4,13 +4,13 @@
 // a new card is routed by route.py (one headless Claude call) as in v1.
 // Agent terminals carry the label herdr.board=<task id>. A card can have several sessions;
 // each one is a row that jumps to its tab, or reopens the Claude session if the tab is gone.
-// An expanded card shows each session's last answer (store.py reads it from the transcript
-// when the agent finishes). Follow-ups go in the agent's own tab.
+// Clicking a card opens its newest live session (else its newest one). Follow-ups go in the
+// agent's own tab.
 // Files (dropped, or picked with the clip) attach to the new task, or to a card before its
 // agent starts (they go in its first message).
 // All writes go through store.py, which board-hc uses too.
 import { View, div, svg, image } from "gpui-kit";
-import { v_flex, h_flex, TextareaState, Textarea, Scrollbar, TextView } from "gpui-base";
+import { v_flex, h_flex, TextareaState, Textarea, Scrollbar } from "gpui-base";
 import { exec, hc, spaces, panes, terminals, machines, run, theme, home, appHome, notify, readTextFile, checking, props, pickFiles, knownAgents } from "herdr";
 import { DIR, LABEL, START_GRACE_MS, loadTasks, take, watchBoard, store, sessionsOf, indexTerms, liveTerms, runsAgent, orchestrator, withFiles, attachFiles, detachFile, claimLaunch } from "./common.js";
 import { Watcher } from "./watch.js";
@@ -30,6 +30,12 @@ const NO_PROMPTS = { codex: "--approve-for-me", cursor: "--yolo" };
 const FALLBACK = { claude: { key: "claude", name: "Claude Code", icon: "icons/claude.svg", tint: false, run: ["claude"], installed: true } };
 
 const base = (path) => path.replace(/\/+$/, "").split("/").pop() || path;
+// The session a card click opens, read at click time: the newest live one, else the newest.
+function newestSession(sessions) {
+  const all = terminals();
+  return [...sessions].reverse().find((s) => runsAgent(all.find((x) => x.address === s.terminal), s)) ?? sessions.at(-1);
+}
+
 const short = (text) => text.length > 32 ? `${text.slice(0, 31)}…` : text;
 const merged = (a, b) => [...new Set([...(a ?? []), ...(b ?? [])])];
 // Sorts that list each section newest first; none keeps the board's own order.
@@ -66,7 +72,6 @@ export default class Board extends View {
     this.starting = new Set();
     this.folders = [];
     this.picking = null;
-    this.open = new Set(); // expanded cards
     this.attach = []; // files for the next new task
     this.claimTimers = new Set(); // expiry times of launch claims a redraw is set for
     this.filter = null; // a SECTIONS id shows only that section; null shows all
@@ -386,6 +391,7 @@ export default class Board extends View {
       ...this.folders.filter((f) => !used.has(f)).map((f) => ({ key: f, label: base(f), folder: f, meta: f.replace(home(), "~"), where: { folder: f } })),
     ];
     return v_flex().id(`pick-${task.id}`).max_h(220).overflow_y_scroll().mt(6).rounded(6).border_1().border_color(t.border).bg(t.background)
+      .on_click((_e, cx) => cx.stop_propagation())
       .children(choices.map((c, i) => h_flex().id(`pick-${task.id}-${i}`).h(28).flex_none().px(8).gap(6).items_center().cursor_pointer()
         .hover((s) => s.bg(t.hover))
         .on_click((_e, cx) => { cx.stop_propagation(); this.pick(task, c, cx); })
@@ -410,25 +416,15 @@ export default class Board extends View {
       .when(linked, (el) => el.child(div().flex_none().text_size(11).font_semibold().text_color(t.accent).child(term ? "Open ›" : "Reopen ›")));
   }
 
-  answer(task, s, i, t) {
-    return div().id(`answer-${task.id}-${i}`).mx(4).mb(4).px(8).py(6).rounded(5).bg(t.background).text_size(12)
-      .cursor_default().on_click((_e, cx) => cx.stop_propagation())
-      .child(TextView.markdown(`answer-md-${task.id}-${i}`, s.answer).selectable(true));
-  }
-
   card(task, section, terms, idx, t) {
     const sessions = sessionsOf(task);
     const state = this.routing.has(task.id) ? "Routing…" : this.starting.has(task.id) ? "Starting…"
       : !sessions.length && !task.needs ? (task.fallback ? null : "Waiting for the orchestrator…") : null;
     const unsure = section === "needs" && !sessions.length;
-    const expanded = this.open.has(task.id);
     return v_flex().id(`card-${task.id}`).flex_none().p(8).gap(3).rounded(7).border_1().border_color(t.border).bg(t.surface)
-      .cursor_pointer().hover((s) => s.bg(t.hover))
+      .when(sessions.length > 0, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => this.openSession(task, newestSession(sessions), cx)))
       .on_drop((e, cx) => this.attachToCard(task, e.paths, cx))
-      .on_click((_e, cx) => {
-        if (expanded) this.open.delete(task.id); else this.open.add(task.id);
-        cx.notify();
-      })
       .child(h_flex().gap(6).items_start()
         .child(div().flex_none().mt(2).child(this.agentIcon(task.agent?.key ?? "claude", 13, t)))
         .child(div().flex_1().min_w(0).text_color(t.foreground).child(task.text))
@@ -440,10 +436,9 @@ export default class Board extends View {
         sessions.length || Date.now() - (task.launching ?? 0) < 120000 ? null : (f, cx) => this.detachFromCard(task, f, cx))))
       .when(Boolean(state), (el) => el.child(div().text_size(11.5).text_color(t.dim).child(state)))
       .when(Boolean(task.needs), (el) => el.child(div().text_size(11.5).text_color(t.blocked).child(task.needs.reason)))
-      .when(Boolean(task.note), (el) => el.child(div().text_size(11.5).text_color(t.muted).when(!expanded, (d) => d.truncate()).child(task.note)))
-      .when(sessions.length > 0, (el) => el.child(v_flex().gap(1).children(sessions.flatMap((s, i) =>
-        [this.sessionRow(task, s, i, idx, t), ...(expanded && s.answer ? [this.answer(task, s, i, t)] : [])]))))
-      .when(unsure || (expanded && sessions.length > 0), (el) => el
+      .when(Boolean(task.note), (el) => el.child(div().id(`note-${task.id}`).text_size(11.5).text_color(t.muted).truncate().tooltip(task.note).child(task.note)))
+      .when(sessions.length > 0, (el) => el.child(v_flex().gap(1).children(sessions.map((s, i) => this.sessionRow(task, s, i, idx, t)))))
+      .when(unsure || sessions.length > 0, (el) => el
         .child(div().id(`pick-open-${task.id}`).mt(2).px(6).py(2).rounded(5).border_1().border_color(t.border)
           .text_size(11.5).text_color(t.foreground).hover((s) => s.bg(t.hover)).cursor_pointer()
           .tooltip(unsure ? "Choose where an agent starts" : "Start a fresh agent for this card in another space")
