@@ -1,6 +1,6 @@
 import { View, div, image, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { theme, run, props, window, shared, setShared, updates, layout } from "herdr";
+import { theme, run, props, window, shared, setShared, updates, layout, openOverlay } from "herdr";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -47,7 +47,11 @@ export default class WorkspaceChrome extends View {
     }
     return h_flex().size_full().bg(t.chrome).pl(collapsed ? 6 : 14).pr(10).gap(4).items_center().text_size(13.5)
       .when(window()?.platform === "macos" && !window()?.fullscreen && !collapsed, el => el.pl(76))
-      .when(!collapsed, el => el.child(h_flex().flex_1().gap(8).items_center().child(image("frame/welcome/herdr.png").size(20).rounded(5)).child(div().font_semibold().text_color(t.foreground).child("Herdr"))))
+      // The logo and title open my dashboard (mods/my-dashboard).
+      .when(!collapsed, el => el.child(h_flex().flex_1().child(h_flex().id("dashboard").gap(8).px(4).ml(-4).h(26).items_center().rounded(6).cursor_pointer()
+        .hover(s => s.bg(t.hover)).tooltip("Dashboard").on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_click(() => openOverlay({ mod: "my-dashboard", kind: "dialog", width: 820, height: 0.85 }))
+        .child(image("frame/welcome/herdr.png").size(20).rounded(5)).child(div().font_semibold().text_color(t.foreground).child("Herdr")))))
       .when(!collapsed, el => el.child(this.button("search", svg("mods/my-workspace-chrome/search.svg").size(15), () => run("mod.open", { name: "my-picker" }))))
       // On the macOS rail the traffic lights fill the row; the agents list's » unfolds it.
       .when(!(collapsed && window()?.platform === "macos"), el => el.child(this.button("sidebar-toggle", svg("mods/my-workspace-chrome/sidebar.svg").size(15), toggleSidebar)));
