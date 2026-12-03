@@ -32,8 +32,9 @@ function sessionName(pane, titles) {
 
 // The right sidebar ("panel") holds "panel-head", a copy of this mod with part
 // "panel-head" that draws the panel buttons, above the "panel-body" stack. Closed, the
-// body hides and the sidebar folds to a rail of the same buttons as icons. The open width
-// is shared state: the tab bar and panel-head copies each have their own localStorage.
+// body hides and the sidebar folds to a rail of the same buttons as icons. Open or closed,
+// and which panel shows, is the same in every space. The open width is shared state: the
+// tab bar and panel-head copies each have their own localStorage.
 const RAIL_PX = 44;
 
 function panelItems() {
@@ -72,37 +73,6 @@ export default class Tabs extends View {
     this.pressed = null;
     this.scroll = ScrollHandle.new();
     this.headScroll = ScrollHandle.new();
-    this.panels = JSON.parse(localStorage.getItem("panels") ?? "{}");
-    // The per-space orchestrator tab ("side") was replaced by the global one.
-    for (const id in this.panels) if (this.panels[id] === "side") this.panels[id] = "global";
-  }
-
-  // The side panel is remembered per space: switching shows that space's choice
-  // (closed if it never had one), and opening or closing it records it.
-  syncPanel(space, panel, body, enabled) {
-    if (!space || !panel) return;
-    const now = !body || body.hidden ? null : body.active ?? null;
-    if (space.id !== this.space) {
-      const first = this.space === undefined;
-      this.space = space.id; this.pending = null;
-      if (!(first && !(space.id in this.panels))) {
-        const stored = this.panels[space.id] ?? null, want = enabled.includes(stored) ? stored : null;
-        if (want !== now) {
-          this.pending = { want, until: Date.now() + 1000 };
-          if (want) openPanel(want);
-          else closePanel();
-          return;
-        }
-      }
-    }
-    // Until the restore lands (or something else won), the old state isn't a choice.
-    if (this.pending) {
-      if (this.pending.want !== now && Date.now() < this.pending.until) return;
-      this.pending = null;
-    }
-    if (this.panels[space.id] === now) return;
-    this.panels[space.id] = now;
-    localStorage.setItem("panels", JSON.stringify(this.panels));
   }
 
   // The panel buttons at the top of the right sidebar: a row with labels when it is open,
@@ -120,7 +90,15 @@ export default class Tabs extends View {
         .on_click(() => on ? closePanel() : openPanel(id))
         .child(svg(icon).size(14)).when(open, el => el.child(label));
     };
-    const list = panelItems(), items = list.map(item);
+    const list = panelItems();
+    // Like the left sidebar's button: folds the panel to its rail, or opens the last panel shown.
+    const last = list.some(p => p.id === body?.active) ? body.active : list[0]?.id;
+    const toggle = div().id("panel-toggle").size(26).flex_none().flex().items_center().justify_center().rounded(6)
+      .text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)).tooltip(open ? "Close panel" : "Open panel")
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click(() => open ? closePanel() : openPanel(last))
+      .child(svg("mods/my-tabs/panel.svg").size(15));
+    const items = [toggle, ...list.map(item)];
     // A narrow panel scrolls its buttons; the shown one is kept in view on resize.
     const active = open ? list.findIndex(p => p.id === body.active) : -1;
     return open
@@ -191,8 +169,6 @@ export default class Tabs extends View {
     const lightsPadding = w?.platform === "macos" && w.titlebar === "none" && !w.fullscreen && root?.traffic_lights
       ? Math.max(10, (root.traffic_lights[0] + 64) / settings().zoom - (sidebar?.hidden ? 0 : sidebar?.size?.px ?? 0))
       : 10;
-    const panel = find(root, "panel"), body = find(root, "panel-body");
-    this.syncPanel(space, panel, body, panelItems().map(p => p.id));
     return h_flex().size_full().min_w(0).px(10).pl(lightsPadding).gap(3).items_center().bg(t.chrome).border_b(1).border_color(t.border)
       .on_mouse_up("left", () => { this.pressed = null; })
       .child(h_flex().id("tab-scroll").flex_1().min_w(0).h_full().items_center().gap(3).overflow_x_scrollbar().track_scroll(this.scroll)
