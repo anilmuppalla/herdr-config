@@ -11,6 +11,7 @@
       "Bash(board-hc read *)",
       "Bash(board-hc wait *)",
       "Bash(board-hc send *)",
+      "Bash(board-hc neon *)",
       "Bash(board-hc split *)",
       "Bash(board-hc new *)",
       "Bash(board-hc card *)",

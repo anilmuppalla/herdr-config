@@ -541,6 +541,54 @@ class Split(Base):
         self.assertNotIn("done", kids["c1-2"])
 
 
+class Neon(Base):
+    def setUp(self):
+        super().setUp()
+        write(os.path.join(self.fake, "space"), self.research)
+        self.assertEqual(self.call(bhc.new, "c1", ["--space", "s1"])[0], 0)
+        self.addCleanup(setattr, bhc, "ask_neon", bhc.ask_neon)
+        self.asked = []
+
+    def neon(self, reply, why: str = "", terminal: str = "t1") -> tuple[int, dict]:
+        bhc.ask_neon = lambda prompt, folder: (self.asked.append((prompt, folder)), (reply, why))[1]
+        code, text = self.call(bhc.neon, "c1", terminal)
+        return code, json.loads(text) if code == 0 else {}
+
+    def test_returns_neons_answer_and_sends_nothing(self):
+        self.assertEqual(self.neon("ANSWER\nUse option B."), (0, {"answer": "Use option B."}))
+        self.assertFalse(any(c[:2] == ["hc", "send"] for c in self.calls()))
+        prompt, folder = self.asked[0]
+        self.assertIn("Make my-good return 2", prompt)
+        self.assertEqual(folder, self.research)
+
+    def test_no_answer_gives_why(self):
+        self.assertEqual(self.neon("NO_ANSWER\nAnil's taste")[1], {"answer": None, "why": "Anil's taste"})
+
+    def test_a_reply_out_of_form_is_no_answer(self):
+        self.assertIsNone(self.neon("Sure, use B")[1]["answer"])
+
+    def test_a_failed_call_is_no_answer(self):
+        self.assertEqual(self.neon(None, "timed out")[1], {"answer": None, "why": "timed out"})
+
+    def test_refuses_an_older_session(self):
+        store.add_session("c1", {"terminal": "t2", "folder": self.research, "session": None, "started": 2})
+        self.assertEqual(self.neon("ANSWER\nB", terminal="t1")[0], 2)
+
+    def test_an_unknown_folder_is_no_answer_without_asking(self):
+        store.mutate(lambda tasks: store.sessions(store.find(tasks, "c1"))[-1].update(folder=os.path.join(self.tmp, "gone")))
+        self.assertEqual(self.neon("ANSWER\nB")[1], {"answer": None, "why": "the agent's folder is unknown"})
+        self.assertEqual(self.asked, [])
+
+    def test_a_timeout_is_no_answer(self):
+        def slow(*a, **k):
+            raise subprocess.TimeoutExpired("cursor-agent", 1)
+        self.addCleanup(setattr, bhc.subprocess, "run", bhc.subprocess.run)
+        bhc.subprocess.run = slow
+        reply, why = bhc.ask_neon("q", self.research)
+        self.assertIsNone(reply)
+        self.assertIn("didn't answer", why)
+
+
 class NeedsYou(Base):
     def test_takes_a_done_card_out_of_done(self):
         self.done()
