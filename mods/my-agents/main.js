@@ -5,6 +5,9 @@ import { v_flex, h_flex } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, notify } from "herdr";
 import { agentKind, conversationId } from "./conversation.js";
 
+// The spaces rail's tile colors (spaces-pr's MARK), so an agent's tile matches its space's.
+const MARK = { ansi6: "#22a99a", ansi3: "#e3814f", ansi4: "#5b8def", ansi5: "#8b7cf6", ansi2: "#3fae6a", ansi1: "#d9649a" };
+
 function find(node, id) {
   if (node?.id === id) return node;
   for (const child of node?.children ?? []) {
@@ -74,6 +77,17 @@ function windowOf(at, now) {
 const sortOf = () => SORTS.find((s) => s.id === shared("agents.sort")) ?? SORTS[0];
 const SECTION = { 4: "Needs you", 3: "Done", 2: "Working", 1: "Idle" };
 const SECTION_STATUS = { 4: "blocked", 3: "done", 2: "working" };
+
+// WCAG contrast ratio of two #rrggbb colors.
+function contrast(a, b) {
+  const lum = (c) => {
+    const [r, g, bl] = [1, 3, 5].map(i => parseInt(c.slice(i, i + 2), 16) / 255)
+      .map(v => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+    return 0.2126 * r + 0.7152 * g + 0.0722 * bl;
+  };
+  const [x, y] = [lum(a), lum(b)].sort((m, n) => n - m);
+  return (x + 0.05) / (y + 0.05);
+}
 
 function duration(ms) {
   const m = Math.floor(ms / 60000);
@@ -350,7 +364,8 @@ export default class Agents extends View {
     // otherwise read the same.
     // Read the pane snapshot once: every host read copies the whole list into JS.
     const leads = leadPanes(panes());
-    const tabs = new Map(spaces().flatMap(s => s.tabs).map(tab => [tab.id, tab]));
+    const allSpaces = spaces();
+    const tabs = new Map(allSpaces.flatMap(s => s.tabs).map(tab => [tab.id, tab]));
     // A title the agent's hook keeps fresh (~/.claude/hooks/herdr-title.py) beats the
     // one it set at start, but not a tab someone named.
     const fresh = new Map(all.map(t => [t.address, t.labels?.["claude.title"]]));
@@ -368,6 +383,16 @@ export default class Agents extends View {
       if (detail.get(a.address) == null && seen[`${a.space_name}\u0000`] > 1) detail.set(a.address, label(a));
     }
 
+    // Each space gets its own color, in sidebar order, so neighbouring spaces differ.
+    // Repeated or hard-to-read theme colors are dropped; an unknown space stays dim.
+    const hues = collapsed ? [] : [...new Set([t.ansi4, t.ansi5, t.ansi6, t.ansi2, t.ansi3, t.ansi12, t.ansi13, t.ansi14])]
+      .filter(c => contrast(c, t.chrome) >= 3);
+    const spaceIndex = new Map(collapsed ? [] : allSpaces.map((sp, i) => [sp.id, i]));
+    const spaceColor = (id) => spaceIndex.has(id) && hues.length ? hues[spaceIndex.get(id) % hues.length] : t.dim;
+    // On the rail: the color of the space's tile in the spaces rail.
+    const tiles = collapsed ? shared("space.colors") ?? {} : {};
+    const railColor = (id) => { const c = tiles[id] ?? "ansi6"; return c.startsWith("#") ? c : (MARK[c] ?? t[c] ?? t.dim); };
+
     const row = (a, i, subs = []) => {
       const pic = icon(a.program, 16, t.foreground);
       const more = detail.get(a.address);
@@ -384,6 +409,8 @@ export default class Agents extends View {
           .hover((s) => s.bg(t.hover))
           .on_click(() => run("pane.focus", { pane: a.pane }))
           .on_mouse_down("right", this.rightClick(a))
+          .tooltip(a.space_name)
+          .child(div().size(8).flex_none().rounded(2).bg(railColor(a.space)))
           .child(div().flex_1().min_w(0).whitespace_nowrap().text_right().text_color(t.muted).child(String(i + 1)))
           .child(h_flex().w(14).flex_none().items_center().justify_center().child(this.status(t, a, true)));
       }
@@ -439,7 +466,7 @@ export default class Agents extends View {
           })).child(pic)))
         .child(v_flex().flex_1().min_w(0).gap(1)
           .child(div().min_w(0).truncate().text_color(idle ? t.muted : t.foreground).child(name))
-          .when(twoLine, el => el.child(div().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(a.space_name))))
+          .when(twoLine, el => el.child(div().min_w(0).truncate().text_size(12.5).text_color(spaceColor(a.space)).child(a.space_name))))
         .when(Boolean(machine), el => el.child(div().text_size(10).text_color(t.dim).child(machine)))
         .when(subs.length > 0, el => el.child(fold(a, subs)))
         .when(this.hovered === a.address, el => el.child(pin))
@@ -456,7 +483,7 @@ export default class Agents extends View {
       const id = byRecent ? `win-${w}` : byPriority ? `sec-${r}` : `sp-${a.space}`;
       if (groups.at(-1)?.id === id) groups.at(-1).members.push(a);
       else if (byRecent) groups.push({ id, label: WINDOWS[w], status: null, members: [a] });
-      else groups.push({ id, label: byPriority ? SECTION[r] : a.space_name || "", status: byPriority ? SECTION_STATUS[r] : null, members: [a] });
+      else groups.push({ id, label: byPriority ? SECTION[r] : a.space_name || "", status: byPriority ? SECTION_STATUS[r] : null, space: byPriority ? null : a.space, members: [a] });
     }
 
     // A group's header; it folds the group. Folded, it says how many and the most urgent state.
@@ -471,7 +498,7 @@ export default class Agents extends View {
         .flex_none()
         .gap(6)
         .items_center()
-        .text_size(11)
+        .text_size(g.space ? 12.5 : 11)
         .font_medium()
         .cursor_pointer()
         .hover((s) => s.text_color(t.foreground))
@@ -479,7 +506,7 @@ export default class Agents extends View {
           open ? this.folded.add(g.id) : this.folded.delete(g.id);
           cx.notify();
         })
-        .child(div().truncate().text_color(t[g.status] ?? t.dim).child(g.label))
+        .child(div().truncate().text_color(t[g.status] ?? (g.space ? spaceColor(g.space) : t.dim)).child(g.label))
         .when(flat || !open, (el) => el.child(div().text_color(t.dim).child(String(g.members.length))))
         .child(div().flex_1())
         .when(!open, (el) => el

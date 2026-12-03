@@ -14,12 +14,7 @@
 !/mods/my-*/
 !/mods/claude-worktree/
 !/mods/spaces-pr/
-!/side/
-/side/*
-!/side/launch.sh
-!/side/prompt.md
-!/side/settings.json
-!/side/side-hc
+!/orchestrator/
 # Written by Herdr on every start, or local junk
 gpui-kit.d.ts
 jsconfig.json

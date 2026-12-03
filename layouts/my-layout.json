@@ -32,7 +32,7 @@
                 "mod": "spaces-pr"
               },
               "size": {
-                "weight": 1
+                "weight": 1.1437673568725586
               },
               "min": 90
             },
@@ -43,7 +43,7 @@
                 "mod": "my-agents"
               },
               "size": {
-                "weight": 1
+                "weight": 0.8562326431274414
               },
               "min": 90
             }
@@ -64,7 +64,7 @@
         }
       ],
       "size": {
-        "px": 268
+        "px": 399
       },
       "min": 44,
       "max": 480,
@@ -150,7 +150,7 @@
             }
           },
           "size": {
-            "weight": 1
+            "px": 30
           }
         },
         {
@@ -186,18 +186,25 @@
               }
             },
             {
-              "id": "side",
-              "type": "stack",
-              "children": [
-                {
-                  "id": "side-waiting",
-                  "type": "block",
-                  "content": {
-                    "mod": "my-side"
-                  }
-                }
-              ],
-              "active": "side-waiting",
+              "id": "schedules",
+              "type": "block",
+              "content": {
+                "mod": "my-schedules"
+              }
+            },
+            {
+              "id": "board",
+              "type": "block",
+              "content": {
+                "mod": "my-board"
+              }
+            },
+            {
+              "id": "global",
+              "type": "block",
+              "content": {
+                "terminal": "t186"
+              },
               "background": "background",
               "border": {
                 "width": 1,
@@ -206,12 +213,11 @@
               "radius": 10
             }
           ],
-          "active": "files",
-          "hidden": true
+          "active": "board"
         }
       ],
       "size": {
-        "px": 44
+        "px": 713
       },
       "min": 44,
       "max": 900,
@@ -254,6 +260,17 @@
       "id": "worktree-create",
       "content": {
         "mod": "my-worktree-create"
+      },
+      "edge": "right",
+      "align": "center"
+    },
+    {
+      "id": "board-watch",
+      "content": {
+        "mod": "my-board",
+        "props": {
+          "part": "watch"
+        }
       },
       "edge": "right",
       "align": "center"

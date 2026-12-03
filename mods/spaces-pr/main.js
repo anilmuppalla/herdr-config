@@ -44,11 +44,6 @@ const HOME = "my-space-home"; // a pinned space's Home tab
 // that draws space avatars): one strong color per hue, light and dark alike.
 const MARK = { ansi6: "#22a99a", ansi3: "#e3814f", ansi4: "#5b8def", ansi5: "#8b7cf6", ansi2: "#3fae6a", ansi1: "#d9649a" };
 
-// A space speaks up only when something in it needs you.
-export function glyph(status) {
-  return status === "blocked" || status === "done" ? "●" : "·";
-}
-
 export function tone(t, status) {
   return t[status] ?? t.unknown;
 }
@@ -386,7 +381,9 @@ export default class Spaces extends View {
 
   // The rows, under a header per machine once one isn't this computer.
   grouped(t, collapsed) {
-    const rows = this.ordered();
+    // The rail draws no tree, so it keeps the model's order: its numbers then read
+    // 1, 2, 3 and match space.select (ctrl-1...).
+    const rows = collapsed ? this.ordered().sort((a, b) => a.i - b.i) : this.ordered();
     const draw = (r) => (collapsed ? this.compact(r, t) : this.row(r, t));
     const remote = [...new Set([...rows.map(r => r.w.machine).filter(Boolean), ...this.machines.map(m => m.name), ...Object.keys(this.reconnecting)])].sort();
     const loading = m => {
@@ -547,22 +544,27 @@ export default class Spaces extends View {
       );
   }
 
+  // The space's color tile from the wide view, with its number; gray once its PR merged.
+  // A corner badge only when something in it needs you.
   compact({ w, i, g }, t) {
+    const color = (shared("space.colors") ?? {})[w.id] ?? "ansi6";
+    const fill = merged(g) ? t.dim : color.startsWith("#") ? color : (MARK[color] ?? t[color]);
+    const loud = w.status === "blocked" || w.status === "done";
     return railCell(h_flex()
       .id(`space-${w.id}`)
-      .relative()
       .w(RAIL_CELL)
-      .h(26)
+      .h(28)
       .rounded(6)
       .justify_center()
       .items_center()
       .when(w.active, (el) => el.bg(t.selected))
       .when(!w.active, (el) => el.hover((s) => s.bg(t.hover)))
       .on_click(() => run("space.select", { id: w.id }))
-      .when(merged(g), (el) => el.tooltip("PR merged: start a new worktree instead of reusing this one.")
-        .child(div().absolute().left(4).top(4).size(5).rounded(3).bg(t.ansi5)))
-      .child(div().text_color(w.active ? t.foreground : t.muted).child(String(i + 1)))
-      .child(div().absolute().right(5).text_color(tone(t, w.status)).child(glyph(w.status))));
+      .tooltip(merged(g) ? `${w.name} \u00b7 PR merged: start a new worktree instead of reusing this one.` : w.name)
+      .child(h_flex().relative().size(20).rounded(5).bg(fill).items_center().justify_center()
+        .text_size(10.5).font_bold().text_color("#ffffff").child(String(i + 1))
+        .when(loud, (el) => el.child(div().absolute().right(-3).top(-3).size(8).rounded(4)
+          .border_1().border_color(t.chrome).bg(tone(t, w.status))))));
   }
 
   render() {
