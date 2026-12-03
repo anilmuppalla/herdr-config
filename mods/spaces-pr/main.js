@@ -394,6 +394,12 @@ export default class Spaces extends View {
     const loadingRow = m => h_flex().id(`machine-loading-${m ?? "local"}`).h(28).flex_none().px(collapsed ? 0 : 8).items_center().when(collapsed, el => el.justify_center()).text_size(12).text_color(t.dim).child(collapsed ? "…" : "Loading…");
     if (!remote.length) return loading(null) && !rows.length ? [loadingRow(null)] : rows.map(draw);
     const machineNames = [null, ...remote];
+    // In the rail, groups follow their first row so the numbers go up down it.
+    // Groups with no rows go to the end.
+    if (collapsed) {
+      const first = (m) => rows.find((r) => (r.w.machine ?? null) === m)?.i ?? Number.MAX_SAFE_INTEGER;
+      machineNames.sort((a, b) => first(a) - first(b));
+    }
     return machineNames.flatMap((m) => {
       const mine = rows.filter((r) => (r.w.machine ?? null) === m);
       const repair = this.reconnecting[m];
