@@ -159,7 +159,7 @@ async function report(onChange, kinds) {
   try { await onChange(kinds); } catch {}
 }
 
-/** The global orchestrator's terminal, while Claude runs in it. */
+/** The global orchestrator's terminal, while its agent runs in it. */
 export function orchestrator(all = terminals()) {
   return all.find((x) => x.state === "live" && x.labels?.[GLOBAL] && !x.program?.shell) ?? null;
 }

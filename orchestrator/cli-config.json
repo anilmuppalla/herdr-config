@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "approvalMode": "allowlist",
+  "sandbox": { "mode": "disabled" },
+  "permissions": {
+    "allow": ["Shell(board-hc)"],
+    "deny": ["Write(**)", "Read(~/.claude/projects/**)", "WebFetch(*)"]
+  }
+}

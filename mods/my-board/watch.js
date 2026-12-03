@@ -10,7 +10,7 @@
 // needs-you (blocked on a prompt of its own, or no status a minute after it started). Only
 // "ready" routes new cards; otherwise the panel uses route.py.
 // Fresh sessions: every few minutes, while it is idle with nothing queued, session.py says
-// whether the session is too big or too old; if so it is ended and launch.sh starts fresh.
+// whether the session is too old; if so it is ended and launch.sh starts fresh.
 import { hc, exec, terminals, layout, readTextFile, writeTextFile, run, machines, shared, home, appHome, notify } from "herdr";
 import { DIR, LABEL, GLOBAL, START_GRACE_MS, loadTasks, take, watchBoard, store, sessionsOf, indexTerms, liveTerms, orchestrator } from "./common.js";
 
@@ -124,11 +124,11 @@ export class Watcher {
     run("layout.set", { layout: tree });
   }
 
-  // Ends a session that session.py says is too big or too old, while it is idle with
+  // Ends a session that session.py says is too old, while it is idle with
   // nothing queued or just sent; ensureGlobal then starts it fresh (launch.sh).
   async maybeFresh() {
     if (Date.now() - this.freshChecked < FRESH_CHECK_MS) return;
-    const orch = orchestrator(), sid = orch?.labels?.["claude.session"];
+    const orch = orchestrator(), sid = orch?.labels?.["cursor.session"];
     if (!sid || !["idle", "done"].includes(orch.status) || this.state.queue.length || this.sending || Date.now() - this.lastSent < 60000) return;
     this.freshChecked = Date.now();
     try {

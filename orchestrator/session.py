@@ -3,12 +3,13 @@
 
   python3 -I session.py check <session id>   prints "keep", or "fresh: <why>"
   python3 -I session.py prime                prints the first message of a fresh session
+  python3 -I session.py started              Cursor's sessionStart and beforeSubmitPrompt hook: saves the chat id
 
-A session is resumed until its context passes the limit or it is a day old. Everything the
+A session (a Cursor chat) is resumed until it is a day old. Cursor's chats don't record
+token counts, and it summarizes a chat itself when the context fills. Everything the
 orchestrator needs lives in the board files (cards, notes, needs, sessions, threads), so a
 fresh session loses nothing: its first message lists the open cards and their agents.
-Limits can be changed in data/my-board/settings.json: orchestrator_max_context_tokens,
-orchestrator_max_age_hours.
+The limit can be changed in data/my-board/settings.json: orchestrator_max_age_hours.
 """
 
 from __future__ import annotations  # Herdr may run macOS's Python 3.9
@@ -18,13 +19,14 @@ import json
 import os
 import subprocess
 import sys
-from datetime import datetime, timezone
+import time
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, os.path.realpath(os.path.join(HERE, "..", "mods", "my-board")))
 import store  # noqa: E402
 
-PROJECTS = os.path.expanduser("~/.claude/projects")
+# The orchestrator's own Cursor config folder (launch.sh sets CURSOR_CONFIG_DIR to it).
+CHATS = os.path.expanduser("~/.claude/herdr-side/global/cursor/chats")
 
 
 def setting(key: str, default: float) -> float:
@@ -36,26 +38,16 @@ def setting(key: str, default: float) -> float:
 
 
 def check(session_id: str) -> str:
-    paths = glob.glob(os.path.join(PROJECTS, "*", f"{os.path.basename(session_id)}.jsonl"))
+    paths = glob.glob(os.path.join(CHATS, "*", os.path.basename(session_id), "meta.json"))
     if not paths:
-        return "fresh: no transcript"
-    first, context = None, 0
-    with open(paths[0]) as f:
-        for line in f:
-            try:
-                r = json.loads(line)
-            except ValueError:
-                continue
-            if first is None and r.get("timestamp"):
-                first = datetime.fromisoformat(r["timestamp"].replace("Z", "+00:00"))
-            usage = (r.get("message") or {}).get("usage") if r.get("type") == "assistant" else None
-            if usage and not r.get("isSidechain"):
-                context = sum(usage.get(k) or 0 for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
-    limit = setting("orchestrator_max_context_tokens", 120_000)
-    if context > limit:
-        return f"fresh: context {context} tokens is over {int(limit)}"
+        return "fresh: no chat"
+    try:
+        with open(paths[0]) as f:
+            created = float(json.load(f)["createdAtMs"]) / 1000
+    except (OSError, ValueError, KeyError, TypeError):
+        return "fresh: chat has no start time"
     hours = setting("orchestrator_max_age_hours", 24)
-    if first and (datetime.now(timezone.utc) - first).total_seconds() > hours * 3600:
+    if time.time() - created > hours * 3600:
         return f"fresh: session is over {hours:g} hours old"
     return "keep"
 
@@ -88,8 +80,30 @@ def prime() -> str:
             "all idle or done: check it as a finished agent. Leave the rest until an event names them.")
 
 
+def started() -> None:
+    """Saves the chat id (a new chat, a resume, or /clear in the TUI) to <workspace>/session,
+    which launch.sh resumes, and labels the terminal cursor.session, which the watcher reads."""
+    try:
+        event = json.load(sys.stdin)
+    except ValueError:
+        event = {}
+    print(json.dumps({"continue": True} if event.get("hook_event_name") == "beforeSubmitPrompt" else {}))
+    sid, roots = str(event.get("session_id") or ""), event.get("workspace_roots") or []
+    if not roots or not sid or not all(c in "0123456789abcdef-" for c in sid):
+        return
+    with open(os.path.join(roots[0], "session"), "w") as f:
+        f.write(sid)
+    if os.environ.get("HC_TERMINAL_ID"):
+        subprocess.run(["hc", "label", os.environ["HC_TERMINAL_ID"], f"cursor.session={sid}"], capture_output=True, timeout=10)
+
+
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "check":
+    if sys.argv[1:] == ["started"]:
+        try:
+            started()
+        except Exception:
+            pass
+    elif len(sys.argv) == 3 and sys.argv[1] == "check":
         print(check(sys.argv[2]))
     elif sys.argv[1:] == ["prime"]:
         print(prime())

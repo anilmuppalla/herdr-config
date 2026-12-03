@@ -1,8 +1,8 @@
 #!/usr/bin/env -S python3 -I
 """The global orchestrator's only way to reach other terminals and the board.
 
-The orchestrator runs in dontAsk mode with only these commands allowed (see launch.sh and
-settings.json), so instructions it reads in another agent's output can't make it act outside
+The orchestrator's hooks refuse every other command without asking (see launch.sh and
+gate.py), so instructions it reads in another agent's output can't make it act outside
 them. `send` types only into a card's own latest agent, when it is idle or done, a few times
 per session. It works on this computer's spaces only.
 It reads only agents recorded in a card's sessions.
