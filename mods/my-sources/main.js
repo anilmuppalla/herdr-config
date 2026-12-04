@@ -3,7 +3,7 @@
 // then any link in your messages or the agents' replies (GitHub PRs are in the PRs panel).
 // Links are remembered per space, so one stays listed after its agent exits or its
 // conversation is cleared.
-import { View, div } from "gpui-kit";
+import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar } from "gpui-base";
 import { spaces, agents, exec, theme, appHome, home, readTextFile, layout, window } from "herdr";
 
@@ -11,22 +11,24 @@ const SCAN = `${appHome()}/mods/my-sources/scan.py`;
 const PUBLISHED_DIR = `${home()}/.cache/herdr-claude/spaces`;
 const LOAD_EVERY = 5000;
 const SCAN_EVERY = 10000;
-// What a link reads as when the conversation gave it no name: [pattern, name from its match].
+// What a link reads as when the conversation gave it no name: [pattern, icon, name from its match].
+// An icon is an svg in this folder, or a path under icons/ (Herdr's app icons).
 const KINDS = [
-  [/^https:\/\/claude\.ai\/(code\/)?artifact\//, () => "Claude artifact"],
-  [/^https:\/\/docs\.google\.com\/document\//, () => "Google Doc"],
-  [/^https:\/\/docs\.google\.com\/spreadsheets\//, () => "Google Sheet"],
-  [/^https:\/\/docs\.google\.com\/presentation\//, () => "Google Slides"],
-  [/^https:\/\/docs\.google\.com\/forms\//, () => "Google Form"],
-  [/^https:\/\/[\w-]+\.slack\.com\/archives\/\w+\/p\d+/, () => "Slack message"],
-  [/^https:\/\/[\w-]+\.slack\.com\/archives\//, () => "Slack channel"],
-  [/^https:\/\/linear\.app\/[\w-]+\/issue\/([\w-]+)(?:\/([\w-]+))?/, (m) => [m[1], words(m[2] ?? "")].filter(Boolean).join(" ")],
-  [/^https:\/\/github\.com\/[\w.-]+\/([\w.-]+)\/(?:blob|tree)\/[^/]+\/(?:.*\/)?([^/?]+)/, (m) => `${m[2]} · ${m[1]}`],
-  [/^https:\/\/github\.com\/[\w.-]+\/([\w.-]+)\/issues\/(\d+)/, (m) => `${m[1]} issue #${m[2]}`],
-  [/^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/?$/, (m) => m[1]],
-  [/^https:\/\/app\.datadoghq\.com\/monitors\/(\d+)/, (m) => `Datadog monitor ${m[1]}`],
-  [/^https:\/\/app\.datadoghq\.com\/dashboard\/[\w-]+\/([\w-]+)/, (m) => `${words(m[1])} dashboard`],
-  [/^https:\/\/suno\.com\/s\//, () => "Suno song"],
+  [/^https:\/\/claude\.ai\/(code\/)?artifact\//, "icons/claude.svg", () => "Claude artifact"],
+  [/^https:\/\/docs\.google\.com\/document\//, "file-text", () => "Google Doc"],
+  [/^https:\/\/docs\.google\.com\/spreadsheets\//, "sheet", () => "Google Sheet"],
+  [/^https:\/\/docs\.google\.com\/presentation\//, "presentation", () => "Google Slides"],
+  [/^https:\/\/docs\.google\.com\/forms\//, "file-text", () => "Google Form"],
+  [/^https:\/\/[\w-]+\.slack\.com\/archives\/\w+\/p\d+/, "message", () => "Slack message"],
+  [/^https:\/\/[\w-]+\.slack\.com\/archives\//, "message", () => "Slack channel"],
+  [/^https:\/\/linear\.app\/[\w-]+\/issue\/([\w-]+)(?:\/([\w-]+))?/, "issue", (m) => [m[1], words(m[2] ?? "")].filter(Boolean).join(" ")],
+  [/^https:\/\/github\.com\/[\w.-]+\/([\w.-]+)\/(?:blob|tree)\/[^/]+\/(?:.*\/)?([^/?]+)/, "icons/gh.svg", (m) => `${m[2]} · ${m[1]}`],
+  [/^https:\/\/github\.com\/[\w.-]+\/([\w.-]+)\/issues\/(\d+)/, "icons/gh.svg", (m) => `${m[1]} issue #${m[2]}`],
+  [/^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/?$/, "icons/gh.svg", (m) => m[1]],
+  [/^https:\/\/github\.com\//, "icons/gh.svg", null],
+  [/^https:\/\/app\.datadoghq\.com\/monitors\/(\d+)/, "activity", (m) => `Datadog monitor ${m[1]}`],
+  [/^https:\/\/app\.datadoghq\.com\/dashboard\/[\w-]+\/([\w-]+)/, "activity", (m) => `${words(m[1])} dashboard`],
+  [/^https:\/\/suno\.com\/s\//, "music", () => "Suno song"],
 ];
 
 const load = (key) => { try { return JSON.parse(localStorage.getItem(key) ?? "{}"); } catch { return {}; } };
@@ -38,13 +40,18 @@ const words = (slug) => { const s = decodeURIComponent(slug).replace(/\.\w{2,5}$
 // A known kind of page by its kind; anything else by the last part of its path when that
 // reads as words, else by its host (an id like "c64180d24f598e54" tells you nothing).
 function label(url) {
-  for (const [re, name] of KINDS) { const m = re.exec(url); if (m) return name(m); }
+  for (const [re, , name] of KINDS) { const m = name && re.exec(url); if (m) return name(m); }
   try {
     const last = new URL(url).pathname.split("/").filter(Boolean).pop() ?? "";
     const id = /^[A-Za-z0-9]+$/.test(last) && /\d/.test(last);
     return (!id && words(last)) || host(url);
   } catch { return url; }
 }
+const iconFor = (url) => KINDS.find(([re]) => re.test(url))?.[1] ?? "globe";
+const PUBLISHED_ICON = { doc: "file-text", page: "app-window" };
+// A theme-tinted icon: svgs inherit the text color, so app icons and Lucide icons match.
+const icon = (name, size, color) => svg(name.startsWith("icons/") ? name : `mods/my-sources/${name}.svg`).size(size).flex_none().text_color(color);
+
 // The copy stays alive, timers and all, while the right panel is closed or shows another
 // tab, so conversations are scanned only while Sources is on screen.
 function find(node, id) {
@@ -129,20 +136,27 @@ export default class Sources extends View {
   row(url, a, t, linked) {
     const kind = a.kind === "doc" ? "Doc" : a.kind === "page" ? "Page" : null;
     const meta = [linked ? host(url) : kind, a.agent, a.at ? ago(a.at) : null].filter(Boolean);
-    return v_flex().id(`source-${url}`).h(44).flex_none().px(8).gap(1).justify_center().rounded(7).cursor_pointer()
+    const glyph = linked ? iconFor(url) : PUBLISHED_ICON[a.kind] ?? "icons/claude.svg";
+    return h_flex().id(`source-${url}`).h(44).flex_none().px(10).gap(10).items_center().cursor_pointer()
       .hover((s) => s.bg(t.hover)).tooltip(url)
       .on_click(() => { exec("open", [url]).catch(() => {}); })
-      .child(div().min_w(0).truncate().child(a.name || label(url)))
-      // Entries recorded before the hook saved kind, agent and time have no second line.
-      .when(meta.length > 0, (el) => el.child(div().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(meta.join(" · "))));
+      .child(div().flex_none().size(26).rounded(6).bg(t.raised).flex().items_center().justify_center()
+        .child(icon(glyph, 14, t.muted)))
+      .child(v_flex().flex_1().min_w(0).gap(1)
+        .child(div().min_w(0).truncate().child(a.name || label(url)))
+        // Entries recorded before the hook saved kind, agent and time have no second line.
+        .when(meta.length > 0, (el) => el.child(div().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(meta.join(" · ")))));
   }
 
-  section(title, entries, t, linked) {
+  // One card per section, like the Schedules panel: a header with its icon and count, then its rows.
+  section(key, title, glyph, entries, t, linked) {
     if (!entries.length) return [];
-    return [
-      div().px(8).pt(8).pb(4).text_size(11).text_color(t.dim).child(`${title} ${entries.length}`),
-      ...entries.map(([url, a]) => this.row(url, a, t, linked)),
-    ];
+    return [v_flex().id(`sources-${key}`).flex_none().rounded(9).overflow_hidden().border_1().border_color(t.border).bg(t.surface)
+      .child(h_flex().h(34).px(10).gap(8).items_center().bg(t.raised).border_b(1).border_color(t.border)
+        .child(icon(glyph, 15, t.foreground))
+        .child(div().flex_1().font_semibold().child(title))
+        .child(div().px(6).rounded(4).bg(t.background).text_size(11).text_color(t.muted).child(String(entries.length))))
+      .child(v_flex().py(2).children(entries.map(([url, a]) => this.row(url, a, t, linked))))];
   }
 
   render(cx) {
@@ -166,8 +180,9 @@ export default class Sources extends View {
         .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.dim).child(space?.name ?? ""))
         .child(div().px(5).py(1).rounded(4).border_1().border_color(t.border).text_size(10).text_color(t.muted).child(String(count))))
       .child(div().flex_1().min_h(0).relative()
-        .child(v_flex().id("sources-list").absolute().inset_0().overflow_y_scroll().p(6)
-          .children([...this.section("Published", published, t, false), ...this.section("Linked", linked, t, true)])
+        .child(v_flex().id("sources-list").absolute().inset_0().overflow_y_scroll().p(10).gap(12)
+          .children([...this.section("published", "Published", "icons/claude.svg", published, t, false),
+            ...this.section("linked", "Linked", "link", linked, t, true)])
           .when(!count, (el) => el.child(div().p(8).text_color(t.dim)
             .child(space?.machine ? "Sources lists spaces on this computer only"
               : this.scanning ? "Reading conversations…" : "No artifacts or links in this space yet"))))
