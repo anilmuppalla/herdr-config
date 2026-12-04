@@ -46,6 +46,14 @@ const SORTS = [
 // store.py stamps "updated" on every write; a card from before that uses its newest timestamp.
 const updatedAt = (task) => task.updated ?? Math.max(task.created ?? 0, task.needs?.at ?? 0, task.done ?? 0,
   ...(task.sessions ?? []).flatMap((s) => [s.started ?? 0, s.answer_at ?? 0]));
+// Under the Updated sort each section is split by how long ago a card changed, in local days.
+const AGES = [{ label: "Today", days: 0 }, { label: "Yesterday", days: 1 }, { label: "Last week", days: 7 },
+  { label: "Last month", days: 30 }, { label: "Older", days: Infinity }];
+function ageOf(ms) {
+  const day = new Date(); day.setHours(0, 0, 0, 0);
+  const ago = Math.max(0, Math.ceil((day.getTime() - ms) / 86400000)); // 0 today, 1 yesterday, …
+  return AGES.find((a) => ago <= a.days).label;
+}
 
 // This computer's open spaces with the folder they work in: the first terminal's live
 // folder, as the default mods take it, else the space's own folder.
@@ -523,7 +531,13 @@ export default class Board extends View {
         .child(div().size(7).rounded(4).bg(t[s.color]))
         .child(div().font_semibold().text_size(12).text_color(t.muted).child(s.label))
         .child(div().text_size(11).text_color(t.dim).child(String(groups[s.id].length))))
-      .children(groups[s.id].map(([task, terms]) => this.card(task, s.id, terms, idx, t))));
+      .children(groups[s.id].flatMap(([task, terms], i, list) => {
+        const card = this.card(task, s.id, terms, idx, t);
+        if (this.sort !== "updated") return [card];
+        const age = ageOf(updatedAt(task));
+        if (i && ageOf(updatedAt(list[i - 1][0])) === age) return [card];
+        return [div().id(`age-${s.id}-${age}`).pt(i ? 4 : 0).text_size(10.5).text_color(t.dim).child(age), card];
+      })));
     return v_flex().id("board").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border)
       .text_color(t.foreground).text_size(13)
       .child(h_flex().h(42).flex_none().px(14).gap(8).items_center().border_b(1).border_color(t.border)
