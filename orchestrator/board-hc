@@ -33,11 +33,12 @@ in a card's sessions.
                                       lists them and is done when they are
   board-hc new <card> --space <id>
   board-hc new <card> --folder <candidate folder>
-                                      start the card's agent (Claude, Codex or Cursor, as Anil
+       [--brief <text>]               start the card's agent (Claude, Codex or Cursor, as Anil
                                       picked; Claude if none) in a new tab of a space, or in a
                                       new space opened on a candidate folder (board-hc folders);
                                       it never takes focus. Its message is the card's text, with
-                                      the card's attached files listed after it.
+                                      the card's attached files listed after it, then the brief
+                                      (up to 4000 characters) as "Orchestrator's brief: <text>".
                                       A card that has an agent, or is being started, is left
                                       alone ("started": false and why).
                                       A code card (its folder is in a git repo and isn't the
@@ -303,8 +304,13 @@ def new(card_id: str, rest: list[str]) -> None:
     card(card_id)
     if not CARD_ID.match(card_id):
         fail(f"{card_id} is not a card id board-hc can name a branch after")
+    brief = ""
+    if len(rest) == 4 and rest[2] == "--brief":
+        brief, rest = rest[3].strip(), rest[:2]
+        if not brief or len(brief) > TEXT_MAX:
+            fail(f"a brief is 1 to {TEXT_MAX} characters")
     if len(rest) != 2 or rest[0] not in ("--space", "--folder"):
-        fail("usage: board-hc new <card> --space <id> | --folder <candidate>")
+        fail("usage: board-hc new <card> (--space <id> | --folder <candidate>) [--brief <text>]")
     spaces = local_spaces()
     if rest[0] == "--space":
         space = next((s for s in spaces if s["id"] == rest[1]), None)
@@ -330,6 +336,8 @@ def new(card_id: str, rest: list[str]) -> None:
     task, token, made, tree = claim["task"], claim["task"]["launching"], {}, None
     try:
         message = PREFIX + with_files(task["text"], task.get("files"))
+        if brief:
+            message += f"\n\nOrchestrator's brief: {brief}"
         if repo:  # a code card works in its own worktree, in a space of its own
             tree = make_worktree(card_id, repo)
             folder = tree["worktree"]

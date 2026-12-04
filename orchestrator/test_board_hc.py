@@ -216,6 +216,19 @@ class New(Base):
         self.call(bhc.new, "c1", ["--space", "s1"])
         self.assertNotIn("branch", self.task())
 
+    def test_brief_follows_the_card_text(self):
+        code, _ = self.call(bhc.new, "c1", ["--space", "s1", "--brief", "Plan the steps first; run the tests."])
+        self.assertEqual(code, 0)
+        do = next(c for c in self.calls() if c[:2] == ["herdr-app", "do"])
+        task = json.loads(do[3])["task"]
+        self.assertIn("Make my-good return 2\n\nOrchestrator's brief: Plan the steps first; run the tests.", task)
+        self.assertIn("Orchestrator's brief:", bhc.thread("c1")[0]["text"])
+
+    def test_empty_brief_is_refused(self):
+        code, _ = self.call(bhc.new, "c1", ["--space", "s1", "--brief", "  "])
+        self.assertNotEqual(code, 0)
+        self.assertFalse(self.task().get("sessions"))
+
     def test_failed_launch_removes_worktree_and_branch(self):
         write(os.path.join(self.fake, "fail-do"), "")
         code, _ = self.call(bhc.new, "c1", ["--space", "s1"])
