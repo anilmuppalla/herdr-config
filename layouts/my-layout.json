@@ -5,6 +5,7 @@
     "version": "0.1.15"
   },
   "type": "row",
+  "terminal_menu": "my-menu",
   "children": [
     {
       "id": "sidebar",
