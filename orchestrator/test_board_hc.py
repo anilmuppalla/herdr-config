@@ -950,5 +950,42 @@ class CardAdd(Base):
         self.assertEqual(len(store.read()), 1)
 
 
+class CardAdopt(Base):
+    """card adopt puts an agent Anil started on the board, as the card's own session."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(os.environ.pop, "HC_TERMINAL_ID", None)
+        os.environ["HC_TERMINAL_ID"] = "global-me"
+
+    def adopt(self, t: str, title: str = "Fix the login redirect") -> tuple[int, str]:
+        return self.call(bhc.main, ["card", "adopt", t, title])
+
+    def test_adopts_an_agent_no_card_follows(self):
+        code, text = self.adopt("free-1", "  Fix the   login redirect ")
+        self.assertEqual(code, 0)
+        cid = json.loads(text)["id"]
+        t = store.find(store.read(), cid)
+        self.assertEqual(t["text"], "Fix the login redirect")
+        self.assertEqual([(s["terminal"], s["space"], s["folder"]) for s in t["sessions"]], [("free-1", "s1", self.app)])
+        self.assertEqual(t["turn"], 1)
+        self.assertIn(["hc", "label", "free-1", f"herdr.board={cid}"], self.calls())
+        self.assertFalse(any(c[:2] == ["herdr-app", "do"] for c in self.calls()))  # no new agent
+        self.assertEqual(bhc.cards_by_terminal()["free-1"], cid)
+
+    def test_refuses_a_cards_agent(self):
+        self.assertEqual(self.adopt("c1-agent")[0], 2)  # labeled herdr.board=c1
+        store.mutate(lambda tasks: store.sessions(store.find(tasks, "c1")).append({"terminal": "free-2"}))
+        self.assertEqual(self.adopt("free-2")[0], 2)  # recorded in a card's sessions
+        self.assertEqual(len(store.read()), 1)
+
+    def test_refuses_the_orchestrator_side_chats_shells_and_empty_titles(self):
+        for t in ("global-1", "side-1", "loose-1", "shell-1", "dead-1", "host/t1"):
+            self.assertEqual(self.adopt(t)[0], 2, t)
+        self.assertEqual(self.adopt("free-1", "  ")[0], 2)
+        self.assertEqual(len(store.read()), 1)
+        self.assertFalse(any(c[:2] == ["hc", "label"] for c in self.calls()))
+
+
 if __name__ == "__main__":
     unittest.main()

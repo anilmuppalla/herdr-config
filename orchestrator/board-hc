@@ -78,6 +78,9 @@ in a card's sessions.
   board-hc card ls                    every card, with its sessions' live status
   board-hc card add <text>            put a new card on the board (when Anil asks in chat); it
                                       comes back as a card-added event, to route like any card
+  board-hc card adopt <t> <title>     put a card on the board for an agent no card follows (one
+                                      Anil started), with that agent as its session: no
+                                      card-added event, no new agent
   board-hc card get <card>            one card, with its sessions and thread (and, before it has
                                       an agent, the examples and default that routing uses; for
                                       a split card, its children's status and answers)
@@ -930,6 +933,39 @@ def add_card(text: str) -> None:
     out({"added": True, "id": made["id"]})
 
 
+def adopt(terminal: str, title: str) -> None:
+    """A card for an agent Anil started himself, with that agent as its session: no card-added
+    event (the card already has an agent) and no new agent."""
+    title = " ".join(title.split())
+    if not title or len(title) > TEXT_MAX:
+        fail(f"a card is 1 to {TEXT_MAX} characters")
+    t = space_agent(terminal)
+    address, labels = t["address"], t.get("labels", {})
+    if LABEL in labels:
+        fail(f"{address} is already a card's agent")
+    space = labels["herdr.space"]
+    folder = t.get("cwd") or next((s["folder"] for s in local_spaces() if s["id"] == space), None)
+    made = {}
+
+    def change(tasks):
+        if any(s.get("terminal") == address for x in tasks for s in store.sessions(x)):
+            raise ValueError(f"{address} is already a card's agent")
+        ids, now = {x.get("id") for x in tasks}, store.now_ms()
+        while f"task-{base36(now)}" in ids:
+            now += 1
+        session = {"terminal": address, "space": space, "folder": folder, "session": labels.get("claude.session"),
+                   "started": now}
+        made.update(id=f"task-{base36(now)}", text=title, sessions=[session], note="Adopted: started by Anil",
+                    created=now, turn=1, terminal=address, space=space, folder=folder)
+        tasks.append(dict(made))
+    try:
+        store.mutate(change)
+    except ValueError as e:
+        fail(str(e))
+    call("hc", "label", address, f"{LABEL}={made['id']}")
+    out({"adopted": True, "id": made["id"], "terminal": address, "space": space, "folder": folder})
+
+
 def base36(n: int) -> str:
     digits = ""
     while True:
@@ -946,6 +982,8 @@ def card_command(rest: list[str]) -> None:
         out([with_status(t, terms) for t in store.read()])
     elif sub == "add" and len(args) == 1:
         add_card(args[0])
+    elif sub == "adopt" and len(args) == 2:
+        adopt(*args)
     elif sub == "get" and len(args) == 1:
         terms = live()
         task = with_status(card(args[0]), terms)
@@ -964,7 +1002,7 @@ def card_command(rest: list[str]) -> None:
         # It also takes the card out of Done (the board shows Done over Needs you): a refused merge reopens it.
         store.set_fields(args[0], {"needs": {"reason": " ".join(args[1].split())[:400], "at": int(time.time() * 1000)}, "done": None})
     else:
-        fail("usage: board-hc card ls | add <text> | get <card> | note <card> <text> | done <card> --turn <n> | needs-you <card> <reason>")
+        fail("usage: board-hc card ls | add <text> | adopt <t> <title> | get <card> | note <card> <text> | done <card> --turn <n> | needs-you <card> <reason>")
 
 
 def main(argv: list[str]) -> None:

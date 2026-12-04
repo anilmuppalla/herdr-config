@@ -25,7 +25,8 @@ class Shell(unittest.TestCase):
         for c in ["board-hc spaces", "board-hc push", "board-hc card get task-1", "board-hc new task-1 --space s1",
                   'board-hc send task-1 t9 "please rebase on main"', "board-hc neon task-1 t9", 'board-hc split task-1 "a" "b"',
                   'board-hc remember "no merges (ask first); ok"', "board-hc sweep",
-                  'board-hc card add "Fix the login redirect"']:
+                  'board-hc card add "Fix the login redirect"',
+                  'board-hc card adopt t9 "Fix the login redirect"']:
             self.assertTrue(gate.shell_ok(c), c)
 
     def test_refused(self):

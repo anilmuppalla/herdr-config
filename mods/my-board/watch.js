@@ -3,7 +3,7 @@
 //
 // Events: a card was added; a card's agent finished a turn, is blocked, or has sat idle
 // unfinished for a few minutes; an agent no card follows, in a local space, is blocked or
-// finished a turn (agent-event). Each fires once per state. They queue in events.json and
+// finished a turn (agent-event), or newly started working (agent-started). Each fires once per state. They queue in events.json and
 // go out together, one message, only while the orchestrator is idle or done; the queue is
 // kept across restarts and an event leaves it only once it was typed in.
 //
@@ -234,7 +234,13 @@ export class Watcher {
   // Agents no card follows (Anil's own, in this computer's spaces): an event when one becomes
   // blocked or finishes a turn. One first seen blocked or finished (already settled when the
   // watcher started) is only recorded. Never the orchestrator, side chats or shells.
+  // agent-started, once, for one that wasn't there when the watcher started, START_GRACE_MS
+  // after it first works (the board labels the agents it starts just after starting them), so
+  // the orchestrator can put it on the board (board-hc card adopt). Until then its other events wait.
   observeOthers(all) {
+    const startup = !this.othersSeen;
+    this.othersSeen ??= new Set();
+    this.othersWorking ??= {};
     const ids = new Set(this.tasks.map((t) => t.id));
     const cards = new Set(this.tasks.flatMap((t) => sessionsOf(t).map((s) => s.terminal)));
     const tabs = new Map(spaces().filter((s) => !s.machine).flatMap((s) => s.tabs.map((tab) => [tab.id, tab.name])));
@@ -244,7 +250,18 @@ export class Watcher {
       if (x.state !== "live" || t.includes("/") || !labels["herdr.space"] || labels["herdr.side"] || labels[GLOBAL] || x.program?.shell) continue;
       if (cards.has(t) || ids.has(labels[LABEL])) {
         if (t in agents) { delete agents[t]; this.dirty = true; }
+        delete this.othersWorking[t];
         continue;
+      }
+      const where = `${t} ${labels["herdr.space"]} ${JSON.stringify(tabs.get(labels["herdr.tab"]) ?? "")}`;
+      if (startup) this.othersSeen.add(t);
+      if (!this.othersSeen.has(t)) {
+        if (x.status === "working") this.othersWorking[t] ??= Date.now();
+        if (this.othersWorking[t] && Date.now() - this.othersWorking[t] >= START_GRACE_MS) {
+          this.othersSeen.add(t);
+          delete this.othersWorking[t];
+          this.queue(`agent-started ${where}`);
+        }
       }
       const now = x.status === "working" ? "working" : x.status === "blocked" ? "blocked"
         : ["idle", "done"].includes(x.status) ? "finished" : null;
@@ -252,7 +269,7 @@ export class Watcher {
       if (!now || prev === now) continue;
       agents[t] = now;
       this.dirty = true;
-      if (prev && now !== "working") this.queue(`agent-event ${now} ${t} ${labels["herdr.space"]} ${JSON.stringify(tabs.get(labels["herdr.tab"]) ?? "")}`);
+      if (prev && now !== "working" && !this.othersWorking[t]) this.queue(`agent-event ${now} ${where}`);
     }
   }
 
