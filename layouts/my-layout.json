@@ -203,7 +203,7 @@
               "id": "global",
               "type": "block",
               "content": {
-                "terminal": "t19f"
+                "terminal": "t19s"
               },
               "background": "background",
               "border": {
@@ -217,7 +217,7 @@
         }
       ],
       "size": {
-        "px": 713
+        "px": 848
       },
       "min": 44,
       "max": 900,
