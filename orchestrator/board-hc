@@ -44,7 +44,9 @@ in a card's sessions.
                                       A code card (its folder is in a git repo and isn't the
                                       default folder) gets its own git worktree on branch
                                       board/<card>, in a new space; the card records its repo,
-                                      base branch, branch and worktree.
+                                      base branch, branch and worktree. Its agent is told to mark
+                                      the card ready to merge once its change is committed and
+                                      checked (store.py ready-to-merge): a ready-to-merge event.
   board-hc diff <card>                a code card's commits, uncommitted files and diff against
                                       its base branch, and the exact commit to merge
   board-hc merge <card> <commit>      merge a done herdr-app card's branch into main as one
@@ -90,7 +92,7 @@ in a card's sessions.
                                       since turn n (the event's turn, or card get's)
   board-hc card needs-you <card> <reason>
                                       hand it to Anil, with the reason in one line
-                                      (a done card comes out of Done)
+                                      (a done card comes out of Done, a ready one out of Ready to merge)
 """
 
 from __future__ import annotations  # Herdr may run macOS's Python 3.9
@@ -99,6 +101,7 @@ import fcntl
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -110,6 +113,8 @@ BOARD = os.path.realpath(os.path.join(HERE, "..", "mods", "my-board"))
 sys.path.insert(0, BOARD)  # -I leaves the script's folder off the path; these two are ours
 import route  # noqa: E402  the same candidate folders the board's router uses
 import store  # noqa: E402
+
+STORE = os.path.join(BOARD, "store.py")
 
 PREFIX = "[orchestrator] "
 NEON_MODEL = "gemini-4-neon-high"
@@ -290,7 +295,7 @@ def with_files(text: str, files: list[str] | None) -> str:
 
 def with_status(task: dict, terms: dict[str, dict]) -> dict:
     sessions = [dict(s, status=(terms.get(s["terminal"]) or {}).get("status") or "gone") for s in store.sessions(task)]
-    keep = ("id", "text", "files", "note", "needs", "done", "created", "repo", "base", "branch", "worktree", "merged",
+    keep = ("id", "text", "files", "note", "needs", "done", "ready", "created", "repo", "base", "branch", "worktree", "merged",
             "parent", "children")
     return {**{k: task[k] for k in keep if task.get(k) is not None}, "turn": task.get("turn") or 0, "sessions": sessions}
 
@@ -345,7 +350,9 @@ def new(card_id: str, rest: list[str]) -> None:
             tree = make_worktree(card_id, repo)
             folder = tree["worktree"]
             cmd = ["space.new", {"folder": folder, "focus": False}]
-            message += f"\n\nWork in the git worktree {folder}, on branch {tree['branch']}, and commit your changes there."
+            message += (f"\n\nWork in the git worktree {folder}, on branch {tree['branch']}, and commit your changes there. "
+                        f"When your change is committed and its checks pass, mark the card ready to merge: "
+                        f"python3 -I {shlex.quote(STORE)} ready-to-merge {card_id}")
         cmd[1]["task"] = message
         cmd[1]["argv"] = agent_argv(task.get("agent") or {})
         if cmd[0] == "tab.new":
@@ -393,7 +400,7 @@ def send(card_id: str, terminal: str, text: str) -> None:
     message = PREFIX + text
     # The turn moves first, so a finished event from before this can't mark the card done.
     store.append_thread(card_id, latest, message)
-    store.set_fields(card_id, {"done": None, "needs": None})
+    store.set_fields(card_id, {"done": None, "needs": None, "ready": None})
     call("hc", "send", "--", latest, message)
     out({"sent": True, "terminal": latest})
 
@@ -683,7 +690,7 @@ def merge(card_id: str, reviewed: str) -> None:
             except (OSError, subprocess.SubprocessError):
                 pass
             shutil.rmtree(trial, ignore_errors=True)
-        store.set_fields(card_id, {"merged": head})
+        store.set_fields(card_id, {"merged": head, "ready": None})
         out({"merged": True, "head": head, "check": "passed", "checked": checked, **clean_up(t)})
 
 
@@ -1000,7 +1007,7 @@ def card_command(rest: list[str]) -> None:
     elif sub == "needs-you" and len(args) == 2:
         card(args[0])
         # It also takes the card out of Done (the board shows Done over Needs you): a refused merge reopens it.
-        store.set_fields(args[0], {"needs": {"reason": " ".join(args[1].split())[:400], "at": int(time.time() * 1000)}, "done": None})
+        store.set_fields(args[0], {"needs": {"reason": " ".join(args[1].split())[:400], "at": int(time.time() * 1000)}, "done": None, "ready": None})
     else:
         fail("usage: board-hc card ls | add <text> | adopt <t> <title> | get <card> | note <card> <text> | done <card> --turn <n> | needs-you <card> <reason>")
 

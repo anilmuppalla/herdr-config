@@ -13,6 +13,9 @@ Usage (the board mod runs these; each prints the whole board as JSON):
                                   store the agent's last answer, read from its Claude transcript
   python3 -I store.py follow-up <task id> <turn>   its agent is working again: a new turn, out of
                                   Done; a no-op unless the card is still on <turn>
+  python3 -I store.py ready-to-merge <task id>     its code card's agent committed its change and the
+                                  checks passed: the card shows in Ready to merge until it is
+                                  done, needs Anil or gets a follow-up (prints one line, not the board)
   python3 -I store.py thread <task id> <terminal> <from> <text>    log a message in the card's thread
   python3 -I store.py example <folder> <task text>                remember a space Anil picked for a task
   python3 -I store.py attach <task id> '<paths json>'      add files before the card's agent starts;
@@ -244,8 +247,13 @@ def finish(task_id: str, turn: int) -> list[dict]:
         task = find(tasks, task_id)
         if (task.get("turn") or 0) != turn:
             raise ValueError(f"card {task_id} moved on (turn {task.get('turn') or 0}, not {turn}): not marked done")
-        merge(task, {"done": now_ms(), "needs": None})
+        merge(task, {"done": now_ms(), "needs": None, "ready": None})
     return mutate(change)
+
+
+def ready_to_merge(task_id: str) -> list[dict]:
+    """The card's code agent says its change is committed and checked: the orchestrator merges it."""
+    return set_fields(task_id, {"ready": now_ms()})
 
 
 def follow_up(task_id: str, turn: int) -> list[dict]:
@@ -256,7 +264,7 @@ def follow_up(task_id: str, turn: int) -> list[dict]:
         task = find(tasks, task_id)
         if (task.get("turn") or 0) != turn:
             return False
-        merge(task, {"done": None, "needs": None})
+        merge(task, {"done": None, "needs": None, "ready": None})
         next_turn(task)
     return mutate(change)
 
@@ -395,6 +403,10 @@ def main(argv: list[str]) -> None:
         tasks = release(rest[0], int(rest[1]))
     elif cmd == "follow-up" and len(rest) == 2:
         tasks = follow_up(rest[0], int(rest[1]))
+    elif cmd == "ready-to-merge" and len(rest) == 1:
+        ready_to_merge(rest[0])
+        print(f"Card {rest[0]} is ready to merge.")
+        return
     elif cmd == "thread" and len(rest) == 4:
         append_thread(rest[0], rest[1], rest[3], rest[2])
         tasks = read()

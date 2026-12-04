@@ -3,7 +3,8 @@
 //
 // Events: a card was added; a card's agent finished a turn, is blocked, or has sat idle
 // unfinished for a few minutes; an agent no card follows, in a local space, is blocked or
-// finished a turn (agent-event), or newly started working (agent-started). Each fires once per state. They queue in events.json and
+// finished a turn (agent-event), or newly started working (agent-started); a card's agent marked
+// it ready to merge (ready-to-merge, once per mark). Each fires once per state. They queue in events.json and
 // go out together, one message, only while the orchestrator is idle or done; the queue is
 // kept across restarts and an event leaves it only once it was typed in.
 //
@@ -35,7 +36,7 @@ function find(node, id) {
 export class Watcher {
   init(cx) {
     this.tasks = [];
-    this.state = { queue: [], last: {}, agents: {}, announced: [], orchestrator: null };
+    this.state = { queue: [], last: {}, agents: {}, announced: [], ready: {}, orchestrator: null };
     this.firstSeen = {};
     this.freshChecked = Date.now();
     this.lastSent = 0;
@@ -195,6 +196,12 @@ export class Watcher {
         this.queue(`card-added ${task.id}: ${JSON.stringify(task.text)}`);
         this.state.announced.push(task.id);
       }
+      // Its agent marked the change committed and checked (store.py ready-to-merge). Keyed by the
+      // mark's time, so a card marked again after a follow-up fires again.
+      if (task.ready && sessions.length && this.state.ready[task.id] !== task.ready) {
+        this.queue(`ready-to-merge ${task.id} ${sessions.at(-1).terminal} ${turn()} ${title}`);
+        this.state.ready[task.id] = task.ready;
+      }
       for (const term of liveTerms(task, idx)) {
         const t = term.address, prev = this.state.last[t], status = term.status;
         const session = sessions.find((s) => s.terminal === t);
@@ -308,6 +315,7 @@ export class Watcher {
     const ids = new Set(this.tasks.map((t) => t.id));
     const live = new Set(terminals().filter((x) => x.state === "live").map((x) => x.address));
     this.state.announced = this.state.announced.filter((id) => ids.has(id));
+    this.state.ready = Object.fromEntries(Object.entries(this.state.ready ?? {}).filter(([id]) => ids.has(id)));
     this.state.last = Object.fromEntries(Object.entries(this.state.last).filter(([t]) => live.has(t)));
     this.state.agents = Object.fromEntries(Object.entries(this.state.agents ?? {}).filter(([t]) => live.has(t)));
     const text = JSON.stringify(this.state, null, 1) + "\n";

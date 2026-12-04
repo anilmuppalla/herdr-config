@@ -20,6 +20,7 @@ const SECTIONS = [
   { id: "todo", label: "To do", color: "dim" },
   { id: "working", label: "Working", color: "working" },
   { id: "needs", label: "Needs you", color: "blocked" },
+  { id: "ready", label: "Ready to merge", color: "accent" },
   { id: "done", label: "Done", color: "done" },
 ];
 const STATUS_COLOR = { working: "working", blocked: "blocked", done: "done", idle: "idle" };
@@ -228,7 +229,7 @@ export default class Board extends View {
         : ["space.new", { folder, argv, task: message, focus: false }];
       const made = await this.launch(command, task.id);
       await this.saveSession(made.terminal, "session", task.id, { terminal: made.terminal, space: made.space, folder, session: null, started: Date.now() });
-      await this.write("set", task.id, { needs: null, done: null, note });
+      await this.write("set", task.id, { needs: null, done: null, ready: null, note });
     } catch (e) {
       await this.write("set", task.id, { needs: { reason: `Couldn't start the agent: ${e.message ?? e}`, at: Date.now() } });
     } finally {
@@ -371,6 +372,8 @@ export default class Board extends View {
     const sessions = sessionsOf(task);
     if (!sessions.length) return task.needs ? "needs" : "todo";
     if (terms.some((x) => x.status === "blocked")) return "needs";
+    // Its agent committed its change and the checks passed (store.py ready-to-merge): the orchestrator merges it.
+    if (task.ready) return "ready";
     const fresh = sessions.some((s) => Date.now() - (s.started ?? 0) < START_GRACE_MS);
     if (terms.some((x) => x.status === "working") || (fresh && terms.length)) return "working";
     if (task.needs) return "needs";

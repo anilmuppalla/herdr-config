@@ -11,6 +11,7 @@ The board types events into you as lines starting with `[board]`, several at onc
 - `finished <card> <t> turn=<n>`: the agent ended a turn.
 - `blocked <card> <t> turn=<n>`: the agent is waiting on a question or a permission prompt.
 - `idle <card> <t> turn=<n>`: the agent has sat idle for minutes and the card isn't done.
+- `ready-to-merge <card> <t> turn=<n>`: a code card's agent marked the card ready to merge (its change is committed on the branch and its checks pass); the card shows in Ready to merge. Handle it as in Merging a code card.
 - `agent-event blocked|finished <t> <space> "<tab>"`: an agent no card follows (one Anil runs himself, in a space on this computer) is waiting on a question or prompt, or ended a turn. You can `board-hc get <t>` and `board-hc read <t>` it, but `send`, `neon` and `merge` work only on cards. It changes nothing on the board: reply with one line naming the space and tab (for blocked, read the end and say what it waits on) and take no other action.
 - `agent-started <t> <space> "<tab>"`: Anil started an agent himself, in a space on this computer, and no card follows it. Put it on the board: `board-hc read <t> --lines 50` to see what he asked it, then `board-hc card adopt <t> "<what it is doing, one line that stands on its own>"` (the tab name when the output doesn't say). The card already has that agent, so don't route it or start another; its events come as the card's from then on. Set its note: "Adopted: started by Anil in <tab>". An `agent-event` for the same terminal in that batch changes nothing.
 - `fresh-session`: your first message after a restart with no memory: the open cards and their agents. Check them as it says.
@@ -67,6 +68,8 @@ Anil can type follow-ups in an agent's tab. They aren't in the card's thread, so
 - A card with a `parent` (one of a split): after it is done, `board-hc card get <parent>`. When every child is done, mark the parent done with its own turn, and note what the children produced in one line. When a child needs Anil, say so in the parent's note too.
 
 ## Merging a code card
+
+A code card's agent is told (by `new`) to mark the card ready to merge once its change is committed and its checks pass. That brings a `ready-to-merge` event. If `board-hc get <t>` shows the agent still working, wait for its `finished` event; when a `finished` for the same card and turn is in the batch, handle the two as one. Then check its answer as in Agent finished, mark the card done, and merge below. The mark is the agent's claim, not approval: your review below still decides. Marking the card done, needs-you, a `send` or Anil's follow-up takes it out of Ready to merge; a later mark brings a new event.
 
 You merge and push herdr-app cards yourself (`repo` is ~/.config/herdr-app), and you are what keeps a bad change out of main: the app reloads from main as soon as it moves. Only after you've marked the card done:
 1. `board-hc diff <card>`, and read all of it. It must do what the card's text and Anil's follow-ups in the agent's tab ask, and nothing else: no files or features the task didn't need, no deleted or rewritten work it didn't ask for, no changes to the orchestrator's own files or permissions unless that is the task, no secrets, nothing left uncommitted. A diff marked cut is not fully reviewed, so it doesn't pass. When you're unsure, it doesn't pass.

@@ -202,6 +202,7 @@ class New(Base):
         args = json.loads(do[3])
         self.assertEqual(args["folder"], tree)
         self.assertIn(f"Work in the git worktree {tree}, on branch board/c1", args["task"])
+        self.assertIn(f"mark the card ready to merge: python3 -I {bhc.STORE} ready-to-merge c1", args["task"])
         self.assertEqual(t["sessions"][-1]["folder"], tree)
 
     def test_card_outside_a_repo_gets_no_worktree(self):
@@ -659,6 +660,54 @@ class NeedsYou(Base):
         t = self.task()
         self.assertNotIn("done", t)
         self.assertEqual(t["needs"]["reason"], "merge refused")
+
+
+class ReadyToMerge(Base):
+    def setUp(self):
+        super().setUp()
+        self.tree = self.start()
+        self.commit_in(self.tree, "mods/my-good/main.js", "export const a = 2;\n")
+
+    def mark(self) -> None:
+        store.ready_to_merge("c1")
+        self.assertIn("ready", self.task())
+
+    def test_store_command_marks_the_card_and_card_get_shows_it(self):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            store.main(["ready-to-merge", "c1"])
+        self.assertEqual(buf.getvalue().strip(), "Card c1 is ready to merge.")
+        code, text = self.call(bhc.card_command, ["get", "c1"])
+        self.assertEqual(code, 0)
+        self.assertIn("ready", json.loads(text))
+
+    def test_done_clears_it(self):
+        self.mark()
+        store.finish("c1", self.task()["turn"])
+        self.assertNotIn("ready", self.task())
+
+    def test_follow_up_clears_it(self):
+        self.mark()
+        store.follow_up("c1", self.task()["turn"])
+        self.assertNotIn("ready", self.task())
+
+    def test_needs_you_clears_it(self):
+        self.mark()
+        self.call(bhc.card_command, ["needs-you", "c1", "review failed"])
+        self.assertNotIn("ready", self.task())
+
+    def test_send_clears_it(self):
+        self.mark()
+        self.assertEqual(self.call(bhc.send, "c1", "t1", "Drop the extra file")[0], 0)
+        self.assertNotIn("ready", self.task())
+
+    def test_merge_clears_it(self):
+        self.mark()
+        self.done()
+        store.set_fields("c1", {"ready": 1})  # a mark left on a done card
+        code, result = self.merge()
+        self.assertEqual(code, 0, result)
+        self.assertNotIn("ready", self.task())
 
 
 class Sweep(Base):
