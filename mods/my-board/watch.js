@@ -2,7 +2,8 @@
 // that keeps the global orchestrator running and types board events into it.
 //
 // Events: a card was added; a card's agent finished a turn, is blocked, or has sat idle
-// unfinished for a few minutes. Each fires once per state. They queue in events.json and
+// unfinished for a few minutes; an agent no card follows, in a local space, is blocked or
+// finished a turn (agent-event). Each fires once per state. They queue in events.json and
 // go out together, one message, only while the orchestrator is idle or done; the queue is
 // kept across restarts and an event leaves it only once it was typed in.
 //
@@ -11,7 +12,7 @@
 // "ready" routes new cards; otherwise the panel uses route.py.
 // Fresh sessions: every few minutes, while it is idle with nothing queued, session.py says
 // whether the session is too old; if so it is ended and launch.sh starts fresh.
-import { hc, exec, terminals, layout, readTextFile, writeTextFile, run, machines, shared, home, appHome, notify } from "herdr";
+import { hc, exec, terminals, spaces, layout, readTextFile, writeTextFile, run, machines, shared, home, appHome, notify } from "herdr";
 import { DIR, LABEL, GLOBAL, START_GRACE_MS, loadTasks, take, watchBoard, store, sessionsOf, indexTerms, liveTerms, orchestrator } from "./common.js";
 
 const EVENTS = `${DIR}/events.json`;
@@ -34,7 +35,7 @@ function find(node, id) {
 export class Watcher {
   init(cx) {
     this.tasks = [];
-    this.state = { queue: [], last: {}, announced: [], orchestrator: null };
+    this.state = { queue: [], last: {}, agents: {}, announced: [], orchestrator: null };
     this.firstSeen = {};
     this.freshChecked = Date.now();
     this.lastSent = 0;
@@ -223,10 +224,36 @@ export class Watcher {
         }
       }
     }
+    this.observeOthers(all);
     // Saved before sent (flush waits for it): an event and the state marking it fired reach
     // disk before it is typed in, so a restart neither loses it nor fires it again.
     if (this.dirty) this.save();
     this.flush(all);
+  }
+
+  // Agents no card follows (Anil's own, in this computer's spaces): an event when one becomes
+  // blocked or finishes a turn. One first seen blocked or finished (already settled when the
+  // watcher started) is only recorded. Never the orchestrator, side chats or shells.
+  observeOthers(all) {
+    const ids = new Set(this.tasks.map((t) => t.id));
+    const cards = new Set(this.tasks.flatMap((t) => sessionsOf(t).map((s) => s.terminal)));
+    const tabs = new Map(spaces().filter((s) => !s.machine).flatMap((s) => s.tabs.map((tab) => [tab.id, tab.name])));
+    const agents = this.state.agents;
+    for (const x of all) {
+      const t = x.address, labels = x.labels ?? {};
+      if (x.state !== "live" || t.includes("/") || !labels["herdr.space"] || labels["herdr.side"] || labels[GLOBAL] || x.program?.shell) continue;
+      if (cards.has(t) || ids.has(labels[LABEL])) {
+        if (t in agents) { delete agents[t]; this.dirty = true; }
+        continue;
+      }
+      const now = x.status === "working" ? "working" : x.status === "blocked" ? "blocked"
+        : ["idle", "done"].includes(x.status) ? "finished" : null;
+      const prev = agents[t];
+      if (!now || prev === now) continue;
+      agents[t] = now;
+      this.dirty = true;
+      if (prev && now !== "working") this.queue(`agent-event ${now} ${t} ${labels["herdr.space"]} ${JSON.stringify(tabs.get(labels["herdr.tab"]) ?? "")}`);
+    }
   }
 
   // The latest session is working again after it finished: a new turn (store.py follow-up).
@@ -265,6 +292,7 @@ export class Watcher {
     const live = new Set(terminals().filter((x) => x.state === "live").map((x) => x.address));
     this.state.announced = this.state.announced.filter((id) => ids.has(id));
     this.state.last = Object.fromEntries(Object.entries(this.state.last).filter(([t]) => live.has(t)));
+    this.state.agents = Object.fromEntries(Object.entries(this.state.agents ?? {}).filter(([t]) => live.has(t)));
     const text = JSON.stringify(this.state, null, 1) + "\n";
     this.saving = (this.saving ?? Promise.resolve()).then(async () => {
       try { await writeTextFile(EVENTS, text, this.disk); }

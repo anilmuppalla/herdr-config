@@ -65,12 +65,23 @@ if sys.argv[1] == "ls":  # the terminals in $FAKE/terminals (a JSON list), else 
     terms = os.path.join(os.environ["FAKE"], "terminals")
     print(json.dumps({"terminals": json.load(open(terms)) if os.path.exists(terms) else []}))
 elif sys.argv[1] == "get":  # a space agent of card c1 (an "other-*" one is c9's), idle unless $FAKE/state says otherwise
-    if os.path.exists(os.path.join(os.environ["FAKE"], "gone-" + sys.argv[-1])):
+    t = sys.argv[-1]
+    if os.path.exists(os.path.join(os.environ["FAKE"], "gone-" + t)):
         print("no such terminal", file=sys.stderr); sys.exit(1)
     state = os.path.join(os.environ["FAKE"], "state")
-    board = "c9" if sys.argv[-1].startswith("other") else "c1"
-    print(json.dumps({"address": sys.argv[-1], "labels": {"herdr.space": "s1", "herdr.board": board},
-                      "status": {"state": open(state).read() if os.path.exists(state) else "idle"}}))
+    labels = {"herdr.space": "s1", "herdr.board": "c9" if t.startswith("other") else "c1"}
+    # free-*: no card's; global-*: the orchestrator; side-*: a side chat; loose-*: in no space;
+    # shell-*: no agent status; dead-*: not live
+    if t.startswith(("free", "global", "side", "loose", "shell", "dead")):
+        labels.pop("herdr.board")
+    if t.startswith("global"):
+        labels["herdr.global"] = "1"
+    if t.startswith("side"):
+        labels["herdr.side"] = "1"
+    if t.startswith("loose"):
+        labels.pop("herdr.space")
+    status = None if t.startswith("shell") else {"state": open(state).read() if os.path.exists(state) else "idle"}
+    print(json.dumps({"address": t, "state": "exited" if t.startswith("dead") else "live", "labels": labels, "status": status}))
 """
 
 
@@ -870,6 +881,39 @@ class SweepClaudeWorktrees(Base):
         self.assertIn("couldn't close space s3", res["swept_spaces"][0]["why_not_cleaned"][0])
         self.assertTrue(os.path.isdir(self.tree))
         self.assertNotEqual(run(self.app, "branch", "--list", "claude/x"), "")
+
+
+class Visibility(Base):
+    """get and read reach any live agent in a local space; send stays on cards."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(os.environ.pop, "HC_TERMINAL_ID", None)
+        os.environ["HC_TERMINAL_ID"] = "global-me"
+
+    def main(self, *argv: str) -> tuple[int, str]:
+        return self.call(bhc.main, list(argv))
+
+    def test_gets_and_reads_an_agent_no_card_follows(self):
+        code, text = self.main("get", "free-1")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(text)["address"], "free-1")
+        self.assertEqual(self.main("read", "free-1", "--lines", "50")[0], 0)
+        self.assertIn(["hc", "read", "--lines", "50", "--", "free-1"], self.calls())
+
+    def test_refuses_the_orchestrator_side_chats_and_terminals_outside_spaces(self):
+        for t in ("global-1", "side-1", "loose-1", "shell-1", "dead-1", "host/t1"):
+            self.assertEqual(self.main("get", t)[0], 2, t)
+            self.assertEqual(self.main("read", t)[0], 2, t)
+        self.assertFalse(any(c[:2] == ["hc", "read"] for c in self.calls()))
+
+    def test_send_neon_and_wait_stay_on_card_agents(self):
+        write(os.path.join(self.fake, "space"), self.research)
+        self.assertEqual(self.call(bhc.new, "c1", ["--space", "s1"])[0], 0)
+        self.assertEqual(self.main("send", "c1", "free-1", "hi")[0], 2)
+        self.assertEqual(self.main("neon", "c1", "free-1")[0], 2)
+        self.assertEqual(self.main("wait", "free-1")[0], 2)
+        self.assertFalse(any(c[:2] in (["hc", "send"], ["hc", "wait"]) for c in self.calls()))
 
 
 class CardAdd(Base):

@@ -11,6 +11,7 @@ The board types events into you as lines starting with `[board]`, several at onc
 - `finished <card> <t> turn=<n>`: the agent ended a turn.
 - `blocked <card> <t> turn=<n>`: the agent is waiting on a question or a permission prompt.
 - `idle <card> <t> turn=<n>`: the agent has sat idle for minutes and the card isn't done.
+- `agent-event blocked|finished <t> <space> "<tab>"`: an agent no card follows (one Anil runs himself, in a space on this computer) is waiting on a question or prompt, or ended a turn. You can `board-hc get <t>` and `board-hc read <t>` it, but `send`, `neon` and `merge` work only on cards. It changes nothing on the board: reply with one line naming the space and tab (for blocked, read the end and say what it waits on) and take no other action.
 - `fresh-session`: your first message after a restart with no memory: the open cards and their agents. Check them as it says.
 
 Handle every event in the batch, then stop. Don't poll or wait for agents: the next event will come to you. Anil can also type to you directly; do what he asks within the rules below.

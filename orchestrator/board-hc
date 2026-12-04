@@ -5,7 +5,8 @@ The orchestrator's hooks refuse every other command without asking (see launch.s
 gate.py), so instructions it reads in another agent's output can't make it act outside
 them. `send` types only into a card's own latest agent, when it is idle or done, a few times
 per session. It works on this computer's spaces only.
-It reads only agents recorded in a card's sessions.
+`get` and `read` work on any live agent in a local space; the rest only on agents recorded
+in a card's sessions.
 
   board-hc spaces                     local spaces: id, name, folder, agents
   board-hc folders                    candidate folders for a new space, and the space open on each
@@ -14,9 +15,10 @@ It reads only agents recorded in a card's sessions.
   board-hc default                    the folder for tasks with no repo or code target, and its space
   board-hc remember <text>            save a standing instruction from Anil (kept across fresh sessions)
   board-hc memory                     the saved instructions, oldest first
-  board-hc get <t>                    one card agent: status, labels, foreground program
+  board-hc get <t>                    one agent in a local space (a card's or not): status, labels,
+                                      foreground program
   board-hc read <t> [--lines N]       its screen and history
-  board-hc wait <t>                   until it stops working
+  board-hc wait <t>                   until a card agent stops working
   board-hc send <card> <t> <text>     type "[orchestrator] <text>" into the card's latest agent
                                       when it is idle or done (never over a prompt), log it in
                                       the card's thread, and take the card out of Done and
@@ -204,6 +206,14 @@ def agent(terminal: str) -> dict:
     labels = t.get("labels", {})
     if "herdr.space" not in labels or "herdr.side" in labels or "herdr.global" in labels:
         fail(f"{terminal} is not an agent in a space")
+    return t
+
+
+def space_agent(terminal: str) -> dict:
+    """A live agent in a local space, a card's or not: a shell reports no agent status."""
+    t = agent(terminal)
+    if t.get("state") != "live" or not t.get("status"):
+        fail(f"{terminal} is not a live agent in a space")
     return t
 
 
@@ -996,9 +1006,9 @@ def main(argv: list[str]) -> None:
     elif command == "sweep" and not rest:
         sweep()
     elif command == "get" and len(rest) == 1:
-        out(card_agent(rest[0]))
+        out(space_agent(rest[0]))
     elif command == "read" and (len(rest) == 1 or (len(rest) == 3 and rest[1] == "--lines" and rest[2].isdigit())):
-        sys.exit(subprocess.run(["hc", "read", *rest[1:], "--", card_agent(rest[0])["address"]]).returncode)
+        sys.exit(subprocess.run(["hc", "read", *rest[1:], "--", space_agent(rest[0])["address"]]).returncode)
     elif command == "wait" and len(rest) == 1:
         sys.exit(subprocess.run(["hc", "wait", "--", card_agent(rest[0])["address"]]).returncode)
     else:
