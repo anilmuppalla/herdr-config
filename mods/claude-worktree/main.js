@@ -3,7 +3,7 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Scrollbar } from "gpui-base";
-import { run, props as rawProps, closeOverlay, theme, spaces, panes, exec, home, focused, readTextFile, pickFolder, shared, setShared, notify } from "herdr";
+import { run, props as rawProps, closeOverlay, theme, spaces, panes, terminals, exec, home, focused, readTextFile, pickFolder, shared, setShared, notify } from "herdr";
 
 // Opened from a key (mod.open) there are no props: make a new worktree of the focused space.
 const props = () => {
@@ -32,7 +32,15 @@ const pickOne = (words) => words[Math.floor(Math.random() * words.length)];
 const hex6 = () => Math.floor(Math.random() * 0x1000000).toString(16).padStart(6, "0");
 // A worktree name like Claude desktop's: adjective-noun-6 hex digits.
 const generatedName = () => `${pickOne(ADJECTIVES)}-${pickOne(NOUNS)}-${hex6()}`;
-const slug = (branch) => branch.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
+const slug = (branch) => {
+  const normalized = branch.normalize("NFC");
+  const name = normalized.replace(/[^\p{L}\p{M}\p{N}._-]+/gu, "-").replace(/^-+|-+$/g, "");
+  if (name) return name;
+  // Hash the original name so symbol-only branches do not share a folder.
+  let hash = 2166136261;
+  for (const char of normalized) hash = Math.imul(hash ^ char.codePointAt(0), 16777619);
+  return `branch-${(hash >>> 0).toString(16).padStart(8, "0")}`;
+};
 const ago = (s) => {
   const d = Date.now() / 1000 - s;
   return d < 3600 ? `${Math.max(1, Math.round(d / 60))}m` : d < 86400 ? `${Math.round(d / 3600)}h` : d < 86400 * 60 ? `${Math.round(d / 86400)}d` : `${Math.round(d / 86400 / 30)}mo`;
@@ -139,7 +147,9 @@ async function repoOf(folder, on) {
   const common = await git(folder, ["rev-parse", "--path-format=absolute", "--git-common-dir"], on);
   if (!top.ok || !common.ok) return null;
   const main = common.out.endsWith("/.git") ? common.out.slice(0, -5) : common.out;
-  return { top: top.out, main, name: main.split("/").pop(), linked: main !== top.out };
+  // A bare repo hidden beside its worktrees (<project>/.bare) is named after its project.
+  const parts = main.split("/"), name = parts.at(-1) === ".bare" ? parts.at(-2) : parts.at(-1);
+  return { top: top.out, main, name, linked: main !== top.out };
 }
 
 export default class Worktree extends View {
@@ -254,10 +264,11 @@ export default class Worktree extends View {
 
   async work(cx) {
     if (this.busy || this.blocked()) return;
+    const remove = props()?.action === "remove";
     this.busy = true;
     this.error = "";
     cx.notify();
-    try { this.error = props().action === "remove" ? await this.remove() : await this.create(); }
+    try { this.error = remove ? await this.remove(cx) : await this.create(); }
     catch (error) { this.error = String(error); }
     this.busy = false;
     if (!this.error) this.close();
@@ -411,8 +422,11 @@ export default class Worktree extends View {
     this.act = { ...this.act, busy: true, error: "" };
     cx.notify();
     const there = spaceOf(c.path, this.list, this.on, spaces(), panes());
-    // Terminals first: a shell sitting in the folder keeps it busy on Windows.
-    if (there) run("space.close", { id: there.id, confirmed: true });
+    const stopped = await this.stopSpace(c.path, there, cx);
+    if (stopped) {
+      this.act = { ...this.act, busy: false, error: stopped };
+      return cx.notify();
+    }
     const r = await git(this.repo.main, ["worktree", "remove", ...(dirty || mods.length > 0 ? ["--force"] : []), c.path], this.on, 600_000);
     if (!r.ok) {
       this.act = { ...this.act, busy: false, error: r.err || "git worktree remove failed." };
@@ -424,7 +438,30 @@ export default class Worktree extends View {
     this.endAct(cx);
   }
 
-  async remove() {
+  // Before git removes a worktree: refuse a locked one (its space stays open), else close
+  // the space showing it and wait for its programs to stop writing in the folder.
+  async stopSpace(path, s, cx) {
+    const list = await git(this.repo.main, ["-c", "core.quotePath=false", "worktree", "list", "--porcelain"], this.on);
+    if (!list.ok) return list.err || "git worktree list failed.";
+    const checkout = list.out.split(/\n\n+/).map((record) => record.split("\n"))
+      .find(([at]) => at === `worktree ${path}`);
+    const lock = checkout?.find((field) => field === "locked" || field.startsWith("locked "));
+    if (lock) return lock === "locked" ? "This worktree is locked." : `This worktree is locked: ${lock.slice(7)}`;
+    if (s?.id) {
+      const tabs = new Set(s.tabs.map((tab) => tab.id));
+      this.closingTerminals = new Set(panes().filter((p) => p.terminal && tabs.has(p.tab)).map((p) => p.terminal));
+      run("space.close", { id: s.id, confirmed: true });
+    }
+    // Closing the space queues the kills.
+    const deadline = Date.now() + 10_000;
+    while (this.closingTerminals?.size && terminals().some((t) => t.state === "live" && this.closingTerminals.has(t.address))) {
+      if (Date.now() >= deadline) return "The space's terminals haven't stopped yet. Press Enter to check again.";
+      await cx.sleep(50);
+    }
+    return "";
+  }
+
+  async remove(cx) {
     const s = this.space();
     const status = await git(this.repo.top, ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain"], this.on);
     if (!status.ok) return status.err || "git status failed.";
@@ -436,11 +473,12 @@ export default class Worktree extends View {
     this.dirty ||= status.out !== "";
     this.unpushed = [...new Set([...this.unpushed, ...unpushed])];
     if (changed) return "It changed since this opened. Enter again removes it anyway.";
-    // Terminals first: a shell sitting in the folder keeps it busy on Windows.
-    run("space.close", { id: s.id, confirmed: true });
+    const stopped = await this.stopSpace(this.repo.top, s, cx);
+    if (stopped) return stopped;
     const force = this.dirty || mods.length > 0;
     const r = await git(this.repo.main, ["worktree", "remove", ...(force ? ["--force"] : []), this.repo.top], this.on, 600_000);
-    return r.ok ? "" : r.err || "git worktree remove failed.";
+    if (!r.ok) return r.err || "git worktree remove failed.";
+    return "";
   }
 
   key(e, cx) {
