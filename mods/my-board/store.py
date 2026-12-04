@@ -25,7 +25,7 @@ Usage (the board mod runs these; each prints the whole board as JSON):
   python3 -I store.py release <task id> <token>    end that launch's claim (token: its "launching")
   python3 -I store.py read                the board as it is (the mod's read when tasks.json is too big)
 
-Every board printed carries "rev", the file's revision: each write adds one, so a reader can
+Every write stamps the cards it changed with "updated" (ms). Every board printed carries "rev", the file's revision: each write adds one, so a reader can
 drop an answer older than a board it already shows.
 """
 
@@ -90,8 +90,14 @@ def mutate(change) -> list[dict]:
     with open(FILE + ".lock", "w", opener=private) as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         tasks = read()
+        before = {t.get("id"): json.dumps(t, sort_keys=True) for t in tasks}
         if change(tasks) is False:
             return tasks
+        # Each card this write changed (or added) gets "updated", for the board's Updated sort.
+        now = now_ms()
+        for t in tasks:
+            if before.get(t.get("id")) != json.dumps(t, sort_keys=True):
+                t["updated"] = now
         tmp = f"{FILE}.{os.getpid()}.tmp"
         with open(tmp, "w", opener=private) as f:
             f.write(json.dumps({"rev": REV + 1, "tasks": tasks}, indent=2) + "\n")

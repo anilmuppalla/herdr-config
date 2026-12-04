@@ -32,6 +32,14 @@ const FALLBACK = { claude: { key: "claude", name: "Claude Code", icon: "icons/cl
 const base = (path) => path.replace(/\/+$/, "").split("/").pop() || path;
 const short = (text) => text.length > 32 ? `${text.slice(0, 31)}…` : text;
 const merged = (a, b) => [...new Set([...(a ?? []), ...(b ?? [])])];
+// Sorts that list each section newest first; none keeps the board's own order.
+const SORTS = [
+  { id: "created", label: "Created", tip: "Newest cards first", key: (task) => task.created ?? 0 },
+  { id: "updated", label: "Updated", tip: "Most recently changed cards first", key: (task) => updatedAt(task) },
+];
+// store.py stamps "updated" on every write; a card from before that uses its newest timestamp.
+const updatedAt = (task) => task.updated ?? Math.max(task.created ?? 0, task.needs?.at ?? 0, task.done ?? 0,
+  ...(task.sessions ?? []).flatMap((s) => [s.started ?? 0, s.answer_at ?? 0]));
 
 // This computer's open spaces with the folder they work in: the first terminal's live
 // folder, as the default mods take it, else the space's own folder.
@@ -62,6 +70,7 @@ export default class Board extends View {
     this.attach = []; // files for the next new task
     this.claimTimers = new Set(); // expiry times of launch claims a redraw is set for
     this.filter = null; // a SECTIONS id shows only that section; null shows all
+    try { this.sort = SORTS.some((x) => x.id === localStorage.getItem("sort")) ? localStorage.getItem("sort") : null; } catch { this.sort = null; }
     // When each card entered Needs you, kept across restarts, to list the newest first (sortNeeds).
     try { this.needsSince = JSON.parse(localStorage.getItem("needsSince") ?? "{}"); } catch { this.needsSince = {}; }
     this.agent = "claude"; // the agent the next new task starts
@@ -484,6 +493,8 @@ export default class Board extends View {
     }
     groups.done.reverse(); // newest done first
     this.sortNeeds(groups.needs);
+    const by = SORTS.find((x) => x.id === this.sort);
+    if (by) for (const list of Object.values(groups)) list.sort(([a], [b]) => by.key(b) - by.key(a));
     const orch = orchestrator(all);
     const stuck = orch && this.health?.terminal === orch.address && this.health.state === "needs-you";
     if (!this.tasks.length) this.filter = null; // an empty board shows only its own message
@@ -497,7 +508,21 @@ export default class Board extends View {
           .when(Boolean(f.color), (el) => el.child(div().size(6).rounded(3).bg(t[f.color])))
           .child(div().text_size(11.5).text_color(on ? t.foreground : f.count ? t.muted : t.dim).child(f.label))
           .child(div().text_size(10.5).text_color(t.dim).child(String(f.count)));
-      }));
+      }))
+      .child(h_flex().ml_auto().gap(4).items_center()
+        .child(div().text_size(11).text_color(t.dim).child("Sort"))
+        .children(SORTS.map((o) => {
+          const on = this.sort === o.id;
+          return div().id(`sort-${o.id}`).h(24).px(8).flex().items_center().rounded(12).border_1().cursor_pointer()
+            .border_color(on ? t.accent : t.border).bg(on ? t.selected : t.background).hover((st) => st.bg(on ? t.selected : t.hover))
+            .tooltip(on ? "Back to the board's own order" : o.tip)
+            .on_click((_e, cx) => {
+              this.sort = on ? null : o.id;
+              try { if (this.sort) localStorage.setItem("sort", this.sort); else localStorage.removeItem("sort"); } catch {}
+              cx.notify();
+            })
+            .child(div().text_size(11.5).text_color(on ? t.foreground : t.muted).child(o.label));
+        })));
     const sections = SECTIONS.filter((s) => groups[s.id].length && (!shown || shown === s)).map((s) => v_flex().id(`section-${s.id}`).flex_none().gap(6)
       .child(h_flex().gap(6).items_center()
         .child(div().size(7).rounded(4).bg(t[s.color]))
