@@ -29,7 +29,7 @@ bhc = importlib.util.module_from_spec(_spec)
 _loader.exec_module(bhc)
 store = bhc.store
 
-# Fakes: `herdr-app ls` lists one space (on $FAKE/space), `do` starts terminal t1 (or fails when
+# Fakes: `herdr-app ls` lists one space (on $FAKE/space) and any in $FAKE/more-spaces, `do` starts terminal t1 (or fails when
 # $FAKE/fail-do exists), `check` fails a mod folder holding a BROKEN file or missing main.js. Every call is logged.
 FAKE_HERDR = """#!/usr/bin/env python3
 import json, os, subprocess, sys
@@ -39,7 +39,9 @@ with open(os.path.join(fake, "calls.jsonl"), "a") as f:
 cmd = sys.argv[1]
 if cmd == "ls":
     folder = open(os.path.join(fake, "space")).read()
-    print(json.dumps({"spaces": [{"id": "s1", "name": "app", "folder": folder, "tabs": []}]}))
+    more = os.path.join(fake, "more-spaces")  # extra spaces, as a JSON list
+    extra = json.load(open(more)) if os.path.exists(more) else []
+    print(json.dumps({"spaces": [{"id": "s1", "name": "app", "folder": folder, "tabs": []}, *extra]}))
 elif cmd == "do":
     if os.path.exists(os.path.join(fake, "fail-do")):
         print(json.dumps({"error": "boom"})); sys.exit(1)
@@ -59,8 +61,9 @@ FAKE_HC = """#!/usr/bin/env python3
 import json, os, sys
 with open(os.path.join(os.environ["FAKE"], "calls.jsonl"), "a") as f:
     f.write(json.dumps(["hc", *sys.argv[1:]]) + "\\n")
-if sys.argv[1] == "ls":
-    print(json.dumps({"terminals": []}))
+if sys.argv[1] == "ls":  # the terminals in $FAKE/terminals (a JSON list), else none
+    terms = os.path.join(os.environ["FAKE"], "terminals")
+    print(json.dumps({"terminals": json.load(open(terms)) if os.path.exists(terms) else []}))
 elif sys.argv[1] == "get":  # a space agent of card c1 (an "other-*" one is c9's), idle unless $FAKE/state says otherwise
     if os.path.exists(os.path.join(os.environ["FAKE"], "gone-" + sys.argv[-1])):
         print("no such terminal", file=sys.stderr); sys.exit(1)
@@ -632,6 +635,147 @@ class NeedsYou(Base):
         t = self.task()
         self.assertNotIn("done", t)
         self.assertEqual(t["needs"]["reason"], "merge refused")
+
+
+class Sweep(Base):
+    def setUp(self):
+        super().setUp()
+        self.tree = self.start()
+        # The space `new` opened on the card's worktree.
+        write(os.path.join(self.fake, "more-spaces"), json.dumps([{"id": "s2", "name": "c1", "folder": self.tree, "tabs": []}]))
+
+    def sweep(self) -> dict:
+        code, text = self.call(bhc.sweep)
+        self.assertEqual(code, 0, text)
+        return json.loads(text)
+
+    def assert_kept(self, res: dict, why: str) -> None:
+        self.assertEqual(res["swept"], [])
+        self.assertEqual([s["card"] for s in res["skipped"]], ["c1"])
+        self.assertIn(why, res["skipped"][0]["why"])
+        self.assertTrue(os.path.isdir(self.tree))
+        self.assertNotEqual(run(self.app, "branch", "--list", "board/c1"), "")
+        self.assertFalse(any(c[2:3] == ["space.close"] for c in self.calls() if c[:2] == ["herdr-app", "do"]))
+        self.assertNotIn("swept", self.task())
+
+    def assert_swept(self, res: dict) -> None:
+        self.assertEqual(res["skipped"], [])
+        self.assertEqual(res["swept"], [{"card": "c1", "closed_spaces": ["s2"], "ended": ["t1"], "removed": True}])
+        self.assertIn(["herdr-app", "do", "space.close", json.dumps({"id": "s2", "confirmed": True})], self.calls())
+        self.assertFalse(os.path.exists(self.tree))
+        self.assertEqual(run(self.app, "branch", "--list", "board/c1"), "")
+        self.assertEqual(self.worktrees(), 1)
+        self.assertIn("swept", self.task())
+
+    def test_sweeps_a_done_card_with_no_commits(self):
+        self.done()
+        self.assert_swept(self.sweep())
+        self.assertEqual(self.sweep(), {"swept": [], "skipped": [], "pruned": []})  # once only
+
+    def test_sweeps_a_branch_squashed_into_main(self):
+        self.commit_in(self.tree, "mods/my-good/main.js", "export const a = 2;\n")
+        run(self.app, "merge", "--squash", "board/c1")
+        run(self.app, "commit", "-q", "-m", "squash")
+        self.done()
+        self.assert_swept(self.sweep())
+
+    def test_sweeps_a_branch_merged_into_main(self):
+        self.commit_in(self.tree, "mods/my-good/main.js", "export const a = 2;\n")
+        run(self.app, "merge", "-q", "--no-ff", "-m", "merge", "board/c1")
+        self.done()
+        self.assert_swept(self.sweep())
+
+    def test_keeps_a_branch_with_unmerged_commits(self):
+        self.commit_in(self.tree, "mods/my-good/main.js", "export const a = 2;\n")
+        self.done()
+        self.assert_kept(self.sweep(), "has changes main lacks")
+
+    def test_keeps_a_dirty_worktree(self):
+        write(os.path.join(self.tree, "notes.txt"), "untracked work")
+        self.done()
+        self.assert_kept(self.sweep(), "uncommitted changes")
+
+    def test_keeps_an_open_card(self):
+        self.assert_kept(self.sweep(), "not done")
+
+    def test_keeps_a_card_whose_agent_is_working(self):
+        write(os.path.join(self.fake, "terminals"), json.dumps([{"address": "t1", "status": "working"}]))
+        self.done()
+        self.assert_kept(self.sweep(), "working")
+
+    def test_closes_the_space_of_a_card_merge_already_cleaned(self):
+        self.done()
+        run(self.app, "worktree", "remove", self.tree)
+        run(self.app, "branch", "-D", "board/c1")
+        res = self.sweep()
+        self.assertEqual(res["swept"], [{"card": "c1", "closed_spaces": ["s2"], "ended": ["t1"], "removed": True}])
+
+    def test_keeps_a_detached_head_with_its_own_commit(self):
+        run(self.tree, "checkout", "-q", "--detach")
+        self.commit_in(self.tree, "mods/my-good/main.js", "export const a = 3;\n")
+        self.done()
+        self.assert_kept(self.sweep(), "not on board/c1")
+
+    def test_leaves_a_space_shared_with_another_card(self):
+        store.mutate(lambda tasks: tasks.append({"id": "c9", "text": "other", "created": 2,
+                                                 "sessions": [{"terminal": "other-t2", "space": "s2"}]}))
+        tabs = [{"name": "1", "terminals": [{"terminal": "t1", "status": "idle"}, {"terminal": "other-t2", "status": "idle"}]}]
+        write(os.path.join(self.fake, "more-spaces"), json.dumps([{"id": "s2", "name": "c1", "folder": self.tree, "tabs": tabs}]))
+        self.done()
+        res = self.sweep()
+        self.assertEqual(res["swept"][0]["closed_spaces"], [])
+        self.assertFalse(os.path.exists(self.tree))
+        self.assertNotIn(["hc", "kill", "--", "other-t2"], self.calls())
+
+    def test_keeps_a_branch_that_moves_during_the_sweep(self):
+        def commit_while_ending(task, problems):
+            self.commit_in(self.tree, "late.txt", "late")
+            return []
+        self.addCleanup(setattr, bhc, "end_agents", bhc.end_agents)
+        bhc.end_agents = commit_while_ending
+        self.done()
+        res = self.sweep()
+        self.assertIn("moved during the sweep", res["swept"][0]["why_not_cleaned"][0])
+        self.assertFalse(res["swept"][0]["removed"])
+        self.assertTrue(os.path.isdir(self.tree))
+        self.assertNotEqual(run(self.app, "branch", "--list", "board/c1"), "")
+        self.assertNotIn("swept", self.task())
+
+    def test_prunes_only_after_a_sweep(self):
+        stale = os.path.join(self.tmp, "stale")
+        run(self.app, "worktree", "add", "-q", "--detach", stale)
+        shutil.rmtree(stale)
+        self.assertEqual(self.sweep()["pruned"], [])  # c1 is open: nothing swept
+        self.assertEqual(self.worktrees(), 3)
+
+    def test_prunes_stale_worktrees(self):
+        stale = os.path.join(self.tmp, "stale")
+        run(self.app, "worktree", "add", "-q", "--detach", stale)
+        shutil.rmtree(stale)
+        self.done()
+        self.assertEqual(self.sweep()["pruned"], [self.app])
+        self.assertEqual(self.worktrees(), 1)
+
+
+class CardAdd(Base):
+    def test_adds_a_card_to_route(self):
+        code, text = self.call(bhc.card_command, ["add", "  Fix the login redirect "])
+        self.assertEqual(code, 0)
+        cid = json.loads(text)["id"]
+        self.assertRegex(cid, r"^task-[0-9a-z]+$")
+        t = store.find(store.read(), cid)
+        self.assertEqual((t["text"], t["sessions"], t["note"]), ("Fix the login redirect", [], None))
+        self.assertNotIn("fallback", t)  # the watcher announces it to the orchestrator
+
+    def test_two_cards_in_the_same_millisecond_get_their_own_ids(self):
+        self.addCleanup(setattr, store, "now_ms", store.now_ms)
+        store.now_ms = lambda: 1000
+        ids = [json.loads(self.call(bhc.card_command, ["add", text])[1])["id"] for text in ("A", "B")]
+        self.assertEqual(len(set(ids)), 2)
+
+    def test_refuses_empty_text(self):
+        self.assertEqual(self.call(bhc.card_command, ["add", "  "])[0], 2)
+        self.assertEqual(len(store.read()), 1)
 
 
 if __name__ == "__main__":

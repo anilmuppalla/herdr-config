@@ -24,11 +24,12 @@ class Shell(unittest.TestCase):
     def test_allowed(self):
         for c in ["board-hc spaces", "board-hc push", "board-hc card get task-1", "board-hc new task-1 --space s1",
                   'board-hc send task-1 t9 "please rebase on main"', "board-hc neon task-1 t9", 'board-hc split task-1 "a" "b"',
-                  'board-hc remember "no merges (ask first); ok"']:
+                  'board-hc remember "no merges (ask first); ok"', "board-hc sweep",
+                  'board-hc card add "Fix the login redirect"']:
             self.assertTrue(gate.shell_ok(c), c)
 
     def test_refused(self):
-        for c in ["ls", "hc ls", "board-hc", "board-hc rm x", "board-hc spaces extra", "./board-hc spaces",
+        for c in ["ls", "hc ls", "board-hc", "board-hc rm x", "board-hc spaces extra", "board-hc sweep now", "./board-hc spaces",
                   "FOO=1 board-hc spaces", "board-hc get t1 && ls", "board-hc get t1; ls", "board-hc read t1 | cat",
                   "board-hc get t1 > /tmp/x", "board-hc get t1#x; ls", "board-hc get t1 #; ls", 'board-hc remember "$(id)"', "board-hc remember `id`",
                   'board-hc remember "open', "board-hc get t1\nls"]:

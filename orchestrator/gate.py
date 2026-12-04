@@ -22,7 +22,7 @@ import shlex
 import sys
 
 # board-hc subcommands that take no arguments, and those that take some.
-BARE = {"spaces", "folders", "examples", "default", "memory", "agents", "push", "--help"}
+BARE = {"spaces", "folders", "examples", "default", "memory", "agents", "push", "sweep", "--help"}
 WITH_ARGS = {"remember", "agents", "get", "read", "wait", "send", "neon", "split", "new", "card", "diff", "merge"}
 HOME = os.path.expanduser("~")
 APP = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))

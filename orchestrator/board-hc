@@ -57,7 +57,16 @@ It reads only agents recorded in a card's sessions.
                                       when any of that fails, which doesn't undo the merge.
   board-hc push                       push main to origin, only when main is the last merge that
                                       passed its check. Never forces, never pushes another ref.
+  board-hc sweep                      clean up done code cards whose base branch already has all
+                                      their changes (merged, squashed or never committed): close
+                                      the card's space on its worktree, end its other agents,
+                                      remove its worktree and board/<card> branch, then run
+                                      git worktree prune. Skips open cards, cards with a working
+                                      or blocked agent, uncommitted changes (untracked files
+                                      too), or commits the base lacks: "skipped" says why.
   board-hc card ls                    every card, with its sessions' live status
+  board-hc card add <text>            put a new card on the board (when Anil asks in chat); it
+                                      comes back as a card-added event, to route like any card
   board-hc card get <card>            one card, with its sessions and thread (and, before it has
                                       an agent, the examples and default that routing uses; for
                                       a split card, its children's status and answers)
@@ -449,23 +458,33 @@ def children(task: dict, terms: dict[str, dict]) -> list[dict]:
     return rows
 
 
-def code_card(card_id: str) -> dict:
-    """The card's repo, base, branch and worktree, checked: tasks.json is also written by the board
-    and by hand, so nothing stored reaches git unchecked. Adds base_sha and head_sha."""
-    task = card(card_id)
+def card_problem(task: dict) -> str | None:
+    """Why a code card's stored repo, base, branch and worktree can't reach git, or None: tasks.json
+    is also written by the board and by hand, so nothing stored reaches git unchecked."""
+    card_id = task.get("id") or ""
     if not task.get("branch"):
-        fail(f"card {card_id} has no branch (not a code card)")
+        return f"card {card_id} has no branch (not a code card)"
     if not CARD_ID.match(card_id) or task["branch"] != f"board/{card_id}":
-        fail(f"card {card_id}'s branch is not board/{card_id}")
+        return f"card {card_id}'s branch is not board/{card_id}"
     repo, base, tree = task.get("repo"), task.get("base"), task.get("worktree")
     if not all(isinstance(x, str) and x for x in (repo, base, tree)) or not os.path.isabs(repo) or not os.path.isabs(tree):
-        fail(f"card {card_id} has no valid repo, base and worktree")
+        return f"card {card_id} has no valid repo, base and worktree"
     if base.startswith("-") or git(repo, "check-ref-format", "--branch", base, check=False).returncode != 0:
-        fail(f"card {card_id}'s base {base!r} is not a branch name")
+        return f"card {card_id}'s base {base!r} is not a branch name"
+    return None
+
+
+def code_card(card_id: str) -> dict:
+    """The card's repo, base, branch and worktree, checked (card_problem). Adds base_sha and head_sha."""
+    task = card(card_id)
+    problem = card_problem(task)
+    if problem:
+        fail(problem)
+    repo = task["repo"]
 
     def sha(branch: str) -> str:
         return git(repo, "rev-parse", "--verify", "--end-of-options", f"refs/heads/{branch}^{{commit}}").stdout.strip()
-    return {**task, "base_sha": sha(base), "head_sha": sha(task["branch"])}
+    return {**task, "base_sha": sha(task["base"]), "head_sha": sha(task["branch"])}
 
 
 def diff(card_id: str) -> None:
@@ -561,6 +580,12 @@ def clean_up(t: dict) -> dict:
     if r.returncode != 0:
         msg = (r.stderr or r.stdout).strip()
         problems.append(msg.splitlines()[0] if msg else "git failed")
+    ended = end_agents(t, problems)
+    return {"cleaned": not problems, "ended": ended, **({"why_not_cleaned": problems} if problems else {})}
+
+
+def end_agents(t: dict, problems: list[str]) -> list[str]:
+    """End the card's live agent terminals; returns those ended and adds failures to problems."""
     ended = []
     for s in store.sessions(t):
         try:  # only a live terminal that still carries this card's label: an address could be reused
@@ -574,7 +599,7 @@ def clean_up(t: dict) -> dict:
                 problems.append(f"couldn't end {s['terminal']}: {(k.stderr or k.stdout).strip()[:200]}")
         except (OSError, ValueError, subprocess.SubprocessError) as e:
             problems.append(f"couldn't end {s['terminal']}: {e}")
-    return {"cleaned": not problems, "ended": ended, **({"why_not_cleaned": problems} if problems else {})}
+    return ended
 
 
 def merge(card_id: str, reviewed: str) -> None:
@@ -652,10 +677,141 @@ def push() -> None:
         out({"pushed": True, "head": head})
 
 
+def ref_sha(repo: str, ref: str) -> str | None:
+    r = git(repo, "rev-parse", "--verify", "--quiet", "--end-of-options", ref, check=False)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def worktree_problem(task: dict, head: str | None) -> str | None:
+    """Why the card's worktree isn't safe to remove: it must be a clean checkout of its branch at
+    `head` (a detached HEAD could hold the only copy of a commit). None when it is, or is gone."""
+    tree, branch = task["worktree"], task["branch"]
+    if not os.path.isdir(tree):
+        return None
+    if not head:
+        return f"{branch} is gone but its worktree remains"
+    top = git(tree, "rev-parse", "--show-toplevel", check=False)
+    if top.returncode != 0 or os.path.realpath(top.stdout.strip()) != os.path.realpath(tree):
+        return f"{tree} is not a git checkout"
+    if (git(tree, "symbolic-ref", "-q", "HEAD", check=False).stdout.strip() != f"refs/heads/{branch}"
+            or git(tree, "rev-parse", "HEAD", check=False).stdout.strip() != head):
+        return f"its worktree is not on {branch} at {head}"
+    if git(tree, "status", "--porcelain").stdout.strip():
+        return f"its worktree has uncommitted changes ({tree})"
+    return None
+
+
+def sweep_problem(task: dict, terms: dict[str, dict]) -> tuple[str | None, str | None]:
+    """(why sweep must leave a done code card alone, or None, and its branch's commit). None when
+    removing its worktree and branch loses nothing: they are clean, and its base already has every
+    change the branch makes."""
+    if any((terms.get(s["terminal"]) or {}).get("status") in ("working", "blocked") for s in store.sessions(task)):
+        return "its agent is working", None
+    repo, base, branch = task["repo"], task["base"], task["branch"]
+    base_sha, head = ref_sha(repo, f"refs/heads/{base}^{{commit}}"), ref_sha(repo, f"refs/heads/{branch}^{{commit}}")
+    if not base_sha:
+        return f"its base {base} is gone", head
+    why = worktree_problem(task, head)
+    if not why and head:
+        # Merging the branch into its base changes nothing: it was merged, squashed in, or never committed to.
+        merged = git(repo, "merge-tree", "--write-tree", "--no-messages", base_sha, head, check=False)
+        if merged.returncode != 0 or merged.stdout.split()[:1] != [ref_sha(repo, f"{base_sha}^{{tree}}")]:
+            why = f"{branch} has changes {base} lacks"
+    return why, head
+
+
+def sweep_card(task: dict, head: str | None, spaces: list[dict], owners: dict[str, str]) -> dict:
+    """Close the card's space on its worktree, end its other agents, then remove the worktree (clean,
+    so no --force) and the branch, only if neither moved from `head` meanwhile. Best effort: what
+    failed is in why_not_cleaned."""
+    repo, branch, tree, problems, closed = task["repo"], task["branch"], task["worktree"], [], []
+    for space in spaces:
+        # Only a space on the card's own worktree, holding nothing but the card's agents.
+        if (space["id"] not in {s.get("space") for s in store.sessions(task)}
+                or os.path.realpath(space["folder"]) != os.path.realpath(tree)
+                or any(owners.get(a["terminal"]) != task["id"] for a in space["agents"])):
+            continue
+        r = subprocess.run(["herdr-app", "do", "space.close", json.dumps({"id": space["id"], "confirmed": True})],
+                           capture_output=True, text=True, timeout=60)
+        try:
+            error = r.returncode != 0 or bool((json.loads(r.stdout or "{}") or {}).get("error"))
+        except ValueError:
+            error = False  # it closed and printed something other than JSON
+        if error:
+            problems.append(f"couldn't close space {space['id']}: {(r.stderr or r.stdout).strip()[:200]}")
+        else:
+            closed.append(space["id"])
+    ended = end_agents(task, problems)
+    # An agent could have committed or written between the check and its end.
+    moved = ref_sha(repo, f"refs/heads/{branch}^{{commit}}") != head
+    why = f"{branch} moved during the sweep" if moved else worktree_problem(task, head)
+    removed = not why and not os.path.isdir(tree)
+    if why:
+        problems.append(why)
+    elif not removed:
+        r = git(repo, "worktree", "remove", tree, check=False)
+        removed = r.returncode == 0
+        if not removed:
+            msg = (r.stderr or r.stdout).strip()
+            problems.append(msg.splitlines()[0] if msg else "git worktree remove failed")
+    if removed and head:
+        r = git(repo, "update-ref", "-d", f"refs/heads/{branch}", head, check=False)  # only if still at head
+        if r.returncode != 0:
+            problems.append((r.stderr or r.stdout).strip()[:200] or f"couldn't delete {branch}")
+    if not problems:
+        store.set_fields(task["id"], {"swept": store.now_ms()})
+    return {"card": task["id"], "closed_spaces": closed, "ended": ended, "removed": removed,
+            **({"why_not_cleaned": problems} if problems else {})}
+
+
+def sweep() -> None:
+    terms, spaces, owners = live(), local_spaces(), cards_by_terminal()
+    swept, skipped, repos = [], [], set()
+    for task in store.read():
+        if not task.get("branch") or task.get("swept"):
+            continue
+        why, head = ("the card is not done" if not task.get("done") else card_problem(task)), None
+        if not why:
+            why, head = sweep_problem(task, terms)
+        if why:
+            skipped.append({"card": task["id"], "why": why})
+        else:
+            swept.append(sweep_card(task, head, spaces, owners))
+            repos.add(task["repo"])
+    for repo in sorted(repos):  # only repos it cleaned up in
+        git(repo, "worktree", "prune", check=False)
+    out({"swept": swept, "skipped": skipped, "pruned": sorted(repos)})
+
 def default() -> dict:
     folder = store.default_folder()
     space = next((s["id"] for s in local_spaces() if route.clean(os.path.realpath(s["folder"])) == route.clean(os.path.realpath(folder))), None)
     return {"folder": folder, "space": space}
+
+
+def add_card(text: str) -> None:
+    """A card like one Anil types on the board: the watcher announces it (card-added) for routing."""
+    text = text.strip()
+    if not text or len(text) > TEXT_MAX:
+        fail(f"a card is 1 to {TEXT_MAX} characters")
+    made = {}
+
+    def change(tasks):
+        ids, now = {t.get("id") for t in tasks}, store.now_ms()
+        while f"task-{base36(now)}" in ids:  # the board names cards by the millisecond
+            now += 1
+        made.update(id=f"task-{base36(now)}", text=text, sessions=[], note=None, created=now)
+        tasks.append(dict(made))
+    store.mutate(change)
+    out({"added": True, "id": made["id"]})
+
+
+def base36(n: int) -> str:
+    digits = ""
+    while True:
+        n, d = divmod(n, 36)
+        digits = "0123456789abcdefghijklmnopqrstuvwxyz"[d] + digits
+        if not n:
+            return digits
 
 
 def card_command(rest: list[str]) -> None:
@@ -663,6 +819,8 @@ def card_command(rest: list[str]) -> None:
     if sub == "ls" and not args:
         terms = live()
         out([with_status(t, terms) for t in store.read()])
+    elif sub == "add" and len(args) == 1:
+        add_card(args[0])
     elif sub == "get" and len(args) == 1:
         terms = live()
         task = with_status(card(args[0]), terms)
@@ -681,7 +839,7 @@ def card_command(rest: list[str]) -> None:
         # It also takes the card out of Done (the board shows Done over Needs you): a refused merge reopens it.
         store.set_fields(args[0], {"needs": {"reason": " ".join(args[1].split())[:400], "at": int(time.time() * 1000)}, "done": None})
     else:
-        fail("usage: board-hc card ls | get <card> | note <card> <text> | done <card> --turn <n> | needs-you <card> <reason>")
+        fail("usage: board-hc card ls | add <text> | get <card> | note <card> <text> | done <card> --turn <n> | needs-you <card> <reason>")
 
 
 def main(argv: list[str]) -> None:
@@ -728,6 +886,8 @@ def main(argv: list[str]) -> None:
         merge(rest[0], rest[1])
     elif command == "push" and not rest:
         push()
+    elif command == "sweep" and not rest:
+        sweep()
     elif command == "get" and len(rest) == 1:
         out(card_agent(rest[0]))
     elif command == "read" and (len(rest) == 1 or (len(rest) == 3 and rest[1] == "--lines" and rest[2].isdigit())):
