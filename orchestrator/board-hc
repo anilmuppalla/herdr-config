@@ -63,7 +63,15 @@ It reads only agents recorded in a card's sessions.
                                       remove its worktree and board/<card> branch, then run
                                       git worktree prune. Skips open cards, cards with a working
                                       or blocked agent, uncommitted changes (untracked files
-                                      too), or commits the base lacks: "skipped" says why.
+                                      too), or commits the base lacks (unless board-hc merge
+                                      recorded a merged commit the base still has and the branch
+                                      gained nothing since): "skipped" says why.
+                                      Also sweeps spaces on a Claude Code worktree (a folder in
+                                      .claude/worktrees/): when no agent in them is working or
+                                      blocked, no open card owns a terminal in them, and the
+                                      worktree is clean, on a branch and fully in main, it closes
+                                      them and removes the worktree and branch. "swept_spaces"
+                                      and "skipped_spaces" (with why).
   board-hc card ls                    every card, with its sessions' live status
   board-hc card add <text>            put a new card on the board (when Anil asks in chat); it
                                       comes back as a card-added event, to route like any card
@@ -712,12 +720,35 @@ def sweep_problem(task: dict, terms: dict[str, dict]) -> tuple[str | None, str |
     if not base_sha:
         return f"its base {base} is gone", head
     why = worktree_problem(task, head)
-    if not why and head:
-        # Merging the branch into its base changes nothing: it was merged, squashed in, or never committed to.
-        merged = git(repo, "merge-tree", "--write-tree", "--no-messages", base_sha, head, check=False)
-        if merged.returncode != 0 or merged.stdout.split()[:1] != [ref_sha(repo, f"{base_sha}^{{tree}}")]:
-            why = f"{branch} has changes {base} lacks"
+    if not why and head and not has_all(repo, base_sha, head) and not merged_in(repo, task.get("merged"), base_sha, head):
+        why = f"{branch} has changes {base} lacks"
     return why, head
+
+
+def has_all(repo: str, base_sha: str, head: str) -> bool:
+    """Merging `head` into `base_sha` changes nothing: it was merged, squashed in, or never committed to."""
+    merged = git(repo, "merge-tree", "--write-tree", "--no-messages", base_sha, head, check=False)
+    return merged.returncode == 0 and merged.stdout.split()[:1] == [ref_sha(repo, f"{base_sha}^{{tree}}")]
+
+
+def merged_in(repo: str, merged, base_sha: str, head: str) -> bool:
+    """board-hc merge squashed the branch into `merged`, the base still has that commit, and the branch
+    gained nothing since. Covers a base whose later commits now conflict with the branch."""
+    return (isinstance(merged, str) and re.fullmatch(r"[0-9a-f]{40}", merged) is not None
+            and git(repo, "merge-base", "--is-ancestor", merged, base_sha, check=False).returncode == 0
+            and has_all(repo, merged, head))
+
+
+def close_space(space_id: str, problems: list[str]) -> bool:
+    r = subprocess.run(["herdr-app", "do", "space.close", json.dumps({"id": space_id, "confirmed": True})],
+                       capture_output=True, text=True, timeout=60)
+    try:
+        error = r.returncode != 0 or bool((json.loads(r.stdout or "{}") or {}).get("error"))
+    except ValueError:
+        error = False  # it closed and printed something other than JSON
+    if error:
+        problems.append(f"couldn't close space {space_id}: {(r.stderr or r.stdout).strip()[:200]}")
+    return not error
 
 
 def sweep_card(task: dict, head: str | None, spaces: list[dict], owners: dict[str, str]) -> dict:
@@ -731,15 +762,7 @@ def sweep_card(task: dict, head: str | None, spaces: list[dict], owners: dict[st
                 or os.path.realpath(space["folder"]) != os.path.realpath(tree)
                 or any(owners.get(a["terminal"]) != task["id"] for a in space["agents"])):
             continue
-        r = subprocess.run(["herdr-app", "do", "space.close", json.dumps({"id": space["id"], "confirmed": True})],
-                           capture_output=True, text=True, timeout=60)
-        try:
-            error = r.returncode != 0 or bool((json.loads(r.stdout or "{}") or {}).get("error"))
-        except ValueError:
-            error = False  # it closed and printed something other than JSON
-        if error:
-            problems.append(f"couldn't close space {space['id']}: {(r.stderr or r.stdout).strip()[:200]}")
-        else:
+        if close_space(space["id"], problems):
             closed.append(space["id"])
     ended = end_agents(task, problems)
     # An agent could have committed or written between the check and its end.
@@ -778,9 +801,93 @@ def sweep() -> None:
         else:
             swept.append(sweep_card(task, head, spaces, owners))
             repos.add(task["repo"])
+    open_terms = {s["terminal"] for t in store.read() if not t.get("done") for s in store.sessions(t)}
+    swept_spaces, skipped_spaces, space_repos = sweep_spaces(spaces, terms, open_terms)
+    repos |= space_repos
     for repo in sorted(repos):  # only repos it cleaned up in
         git(repo, "worktree", "prune", check=False)
-    out({"swept": swept, "skipped": skipped, "pruned": sorted(repos)})
+    out({"swept": swept, "skipped": skipped, "swept_spaces": swept_spaces, "skipped_spaces": skipped_spaces,
+         "pruned": sorted(repos)})
+
+
+def claude_worktree(folder: str) -> tuple[str | None, dict | None]:
+    """(why sweep must leave this Claude Code worktree alone, or None, and its {repo, branch, head}).
+    None when it is a clean linked worktree on a branch other than main, and main has all its changes."""
+    top = git(folder, "rev-parse", "--show-toplevel", check=False)
+    if top.returncode != 0 or os.path.realpath(top.stdout.strip()) != folder:
+        return f"{folder} is not a git checkout", None
+    blocks = [b.splitlines() for b in git(folder, "worktree", "list", "--porcelain").stdout.strip().split("\n\n")]
+    repo = next((line[9:] for line in blocks[0] if line.startswith("worktree ")), None)  # the main checkout comes first
+    mine = next((b for b in blocks[1:] if any(line.startswith("worktree ") and os.path.realpath(line[9:]) == folder
+                                              for line in b)), None)
+    if not repo or not mine:
+        return f"{folder} is not a linked worktree", None
+    branch = next((line[18:] for line in mine if line.startswith("branch refs/heads/")), None)
+    if not branch:
+        return "its worktree is not on a branch (detached)", None
+    if branch == "main":
+        return "its worktree is on main", None
+    if git(folder, "status", "--porcelain").stdout.strip():
+        return f"its worktree has uncommitted changes ({folder})", None
+    main_sha, head = ref_sha(repo, "refs/heads/main^{commit}"), ref_sha(repo, f"refs/heads/{branch}^{{commit}}")
+    if not main_sha:
+        return f"{repo} has no main branch", None
+    if not head or not has_all(repo, main_sha, head):
+        return f"{branch} has changes main lacks", None
+    return None, {"repo": repo, "branch": branch, "head": head}
+
+
+def sweep_spaces(spaces: list[dict], terms: dict[str, dict], open_terms: set[str]) -> tuple[list, list, set]:
+    """Close the spaces on each Claude Code worktree (.claude/worktrees/<name>) that is safe to remove, then
+    remove it and its branch. Spaces sharing a folder go together: removing it would break the others."""
+    by_folder: dict[str, list[dict]] = {}
+    for space in spaces:
+        folder = os.path.realpath(space["folder"])
+        if os.path.dirname(folder).endswith(os.sep + os.path.join(".claude", "worktrees")):
+            by_folder.setdefault(folder, []).append(space)
+    swept, skipped, repos = [], [], set()
+    for folder, group in sorted(by_folder.items()):
+        ids, agents = [s["id"] for s in group], [a for s in group for a in s["agents"]]
+        busy = any(state in ("working", "blocked") for a in agents
+                   for state in ((terms.get(a["terminal"]) or {}).get("status"), a.get("status")))
+        tree = None
+        if any(a["terminal"] in open_terms for a in agents):
+            why = "an open card's agent is in it"
+        elif busy:
+            why = "an agent in it is working or blocked"
+        else:
+            why, tree = claude_worktree(folder)
+        if why or not tree:
+            skipped.append({"spaces": ids, "folder": folder, "why": why})
+            continue
+        swept.append(sweep_space(ids, folder, tree))
+        repos.add(tree["repo"])
+    return swept, skipped, repos
+
+
+def sweep_space(ids: list[str], folder: str, tree: dict) -> dict:
+    """Close the spaces, then remove the worktree (clean, so no --force) and its branch, only if every space
+    closed and the branch didn't move. Best effort: what failed is in why_not_cleaned."""
+    problems, removed = [], False
+    closed = [i for i in ids if close_space(i, problems)]
+    if not problems:
+        # An agent could have committed or written while its space closed.
+        why, now = claude_worktree(folder)
+        if why or now != tree:
+            problems.append(why or f"{tree['branch']} moved during the sweep")
+        else:
+            r = git(tree["repo"], "worktree", "remove", folder, check=False)
+            removed = r.returncode == 0
+            if not removed:
+                msg = (r.stderr or r.stdout).strip()
+                problems.append(msg.splitlines()[0] if msg else "git worktree remove failed")
+    if removed:
+        r = git(tree["repo"], "update-ref", "-d", f"refs/heads/{tree['branch']}", tree["head"], check=False)
+        if r.returncode != 0:
+            problems.append((r.stderr or r.stdout).strip()[:200] or f"couldn't delete {tree['branch']}")
+    return {"spaces": ids, "folder": folder, "branch": tree["branch"], "closed_spaces": closed, "removed": removed,
+            **({"why_not_cleaned": problems} if problems else {})}
+
 
 def default() -> dict:
     folder = store.default_folder()

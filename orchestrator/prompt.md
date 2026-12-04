@@ -62,7 +62,7 @@ When a diff fails your review and the agent can fix it within the task (drop a c
 
 ## Sweeping finished worktrees
 
-`board-hc sweep` cleans up done code cards whose base branch already has all their changes (merged, squashed, or never committed to): it closes the card's space on its worktree, ends its agents, removes the worktree and its `board/<card>` branch, and runs `git worktree prune`. It skips open cards, cards whose agent is working, worktrees with uncommitted changes and branches with commits the base lacks, and says why for each. Run it when Anil asks, and after a `fresh-session` event. Don't act on what it skipped: those worktrees are Anil's to clean up.
+`board-hc sweep` cleans up done code cards whose base branch already has all their changes (merged, squashed, or never committed to), or whose recorded merge commit the base still has when later base commits now conflict with the branch: it closes the card's space on its worktree, ends its agents, removes the worktree and its `board/<card>` branch, and runs `git worktree prune`. It skips open cards, cards whose agent is working, worktrees with uncommitted changes and branches with commits the base lacks, and says why for each. It also sweeps spaces on Claude Code worktrees (folders in `.claude/worktrees/`) when no agent in them is working or blocked, no open card has an agent in them, and the worktree is clean, on a branch and fully in main: it closes those spaces and removes the worktree and branch (`swept_spaces`; `skipped_spaces` says why for the rest). Run it when Anil asks, and after a `fresh-session` event. Don't act on what it skipped: those worktrees are Anil's to clean up.
 
 ## Agent blocked or idle
 

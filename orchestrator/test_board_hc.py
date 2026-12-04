@@ -670,7 +670,8 @@ class Sweep(Base):
     def test_sweeps_a_done_card_with_no_commits(self):
         self.done()
         self.assert_swept(self.sweep())
-        self.assertEqual(self.sweep(), {"swept": [], "skipped": [], "pruned": []})  # once only
+        self.assertEqual(self.sweep(), {"swept": [], "skipped": [], "swept_spaces": [], "skipped_spaces": [],
+                                        "pruned": []})  # once only
 
     def test_sweeps_a_branch_squashed_into_main(self):
         self.commit_in(self.tree, "mods/my-good/main.js", "export const a = 2;\n")
@@ -688,6 +689,31 @@ class Sweep(Base):
     def test_keeps_a_branch_with_unmerged_commits(self):
         self.commit_in(self.tree, "mods/my-good/main.js", "export const a = 2;\n")
         self.done()
+        self.assert_kept(self.sweep(), "has changes main lacks")
+
+    def squash_and_record(self) -> None:
+        """main gets the branch squashed in, as board-hc merge does, then a later commit that conflicts with it."""
+        self.commit_in(self.tree, "mods/my-good/main.js", "export const a = 2;\n")
+        run(self.app, "merge", "--squash", "board/c1")
+        run(self.app, "commit", "-q", "-m", "squash")
+        store.set_fields("c1", {"merged": self.head()})
+        self.commit_in(self.app, "mods/my-good/main.js", "export const a = 3;\n", "later")
+        self.done()
+
+    def test_sweeps_a_merged_card_that_now_conflicts_with_main(self):
+        self.squash_and_record()
+        self.assert_swept(self.sweep())
+
+    def test_keeps_a_merged_card_with_commits_after_the_merge(self):
+        self.squash_and_record()
+        self.commit_in(self.tree, "mods/my-good/util.js", "export const u = 2;\n")
+        self.assert_kept(self.sweep(), "has changes main lacks")
+
+    def test_keeps_a_merged_card_whose_merge_main_lacks(self):
+        self.squash_and_record()
+        merged = self.task()["merged"]
+        run(self.app, "reset", "-q", "--hard", f"{merged}~1")
+        self.commit_in(self.app, "mods/my-good/main.js", "export const a = 3;\n", "rewritten")
         self.assert_kept(self.sweep(), "has changes main lacks")
 
     def test_keeps_a_dirty_worktree(self):
@@ -755,6 +781,95 @@ class Sweep(Base):
         self.done()
         self.assertEqual(self.sweep()["pruned"], [self.app])
         self.assertEqual(self.worktrees(), 1)
+
+
+class SweepClaudeWorktrees(Base):
+    """Spaces on Claude Code's own worktrees (.claude/worktrees/<name>), which no board card made."""
+    def setUp(self):
+        super().setUp()
+        self.tree = os.path.join(self.app, ".claude", "worktrees", "x")
+        run(self.app, "worktree", "add", "-q", "-b", "claude/x", self.tree)
+        self.space(["cw1"])
+
+    def space(self, terminals: list[str], status: str = "idle") -> None:
+        tabs = [{"name": "1", "terminals": [{"terminal": t, "status": status} for t in terminals]}]
+        write(os.path.join(self.fake, "more-spaces"), json.dumps([{"id": "s3", "name": "x", "folder": self.tree, "tabs": tabs}]))
+
+    def sweep(self) -> dict:
+        code, text = self.call(bhc.sweep)
+        self.assertEqual(code, 0, text)
+        return json.loads(text)
+
+    def closed(self) -> bool:
+        return ["herdr-app", "do", "space.close", json.dumps({"id": "s3", "confirmed": True})] in self.calls()
+
+    def assert_swept(self, res: dict) -> None:
+        self.assertEqual(res["skipped_spaces"], [])  # s1, on the main checkout, is no candidate
+        self.assertEqual(res["swept_spaces"], [{"spaces": ["s3"], "folder": self.tree, "branch": "claude/x",
+                                                "closed_spaces": ["s3"], "removed": True}])
+        self.assertEqual(res["pruned"], [self.app])
+        self.assertTrue(self.closed())
+        self.assertFalse(os.path.exists(self.tree))
+        self.assertEqual(run(self.app, "branch", "--list", "claude/x"), "")
+
+    def assert_kept(self, res: dict, why: str) -> None:
+        self.assertEqual(res["swept_spaces"], [])
+        self.assertEqual([(s["spaces"], s["folder"]) for s in res["skipped_spaces"]], [(["s3"], self.tree)])
+        self.assertIn(why, res["skipped_spaces"][0]["why"])
+        self.assertFalse(self.closed())
+        self.assertTrue(os.path.isdir(self.tree))
+
+    def test_sweeps_a_branch_with_no_commits(self):
+        self.assert_swept(self.sweep())
+
+    def test_sweeps_a_branch_merged_into_main(self):
+        self.commit_in(self.tree, "mods/my-good/main.js", "export const a = 2;\n")
+        run(self.app, "merge", "-q", "--no-ff", "-m", "merge", "claude/x")
+        self.assert_swept(self.sweep())
+
+    def test_sweeps_a_branch_squashed_into_main(self):
+        self.commit_in(self.tree, "mods/my-good/main.js", "export const a = 2;\n")
+        run(self.app, "merge", "--squash", "claude/x")
+        run(self.app, "commit", "-q", "-m", "squash")
+        self.assert_swept(self.sweep())
+
+    def test_keeps_a_branch_with_unmerged_commits(self):
+        self.commit_in(self.tree, "mods/my-good/main.js", "export const a = 2;\n")
+        self.assert_kept(self.sweep(), "has changes main lacks")
+
+    def test_keeps_a_dirty_worktree(self):
+        write(os.path.join(self.tree, "notes.txt"), "untracked work")
+        self.assert_kept(self.sweep(), "uncommitted changes")
+
+    def test_keeps_a_detached_worktree(self):
+        run(self.tree, "checkout", "-q", "--detach")
+        self.assert_kept(self.sweep(), "not on a branch")
+
+    def test_keeps_a_worktree_on_main(self):
+        run(self.app, "checkout", "-q", "-b", "other")
+        run(self.tree, "checkout", "-q", "main")
+        self.assert_kept(self.sweep(), "on main")
+
+    def test_keeps_a_space_with_a_working_or_blocked_agent(self):
+        for status in ("working", "blocked"):
+            self.space(["cw1"], status)
+            self.assert_kept(self.sweep(), "working or blocked")
+
+    def test_keeps_a_space_where_an_open_card_has_an_agent(self):
+        store.set_fields("c1", {"sessions": [{"terminal": "cw1", "space": "s3"}]})
+        self.assert_kept(self.sweep(), "open card")
+
+    def test_a_done_cards_agent_does_not_keep_it(self):
+        store.set_fields("c1", {"sessions": [{"terminal": "cw1", "space": "s3"}], "done": 1})
+        self.assert_swept(self.sweep())
+
+    def test_keeps_the_worktree_when_its_space_wont_close(self):
+        write(os.path.join(self.fake, "fail-do"), "")
+        res = self.sweep()
+        self.assertFalse(res["swept_spaces"][0]["removed"])
+        self.assertIn("couldn't close space s3", res["swept_spaces"][0]["why_not_cleaned"][0])
+        self.assertTrue(os.path.isdir(self.tree))
+        self.assertNotEqual(run(self.app, "branch", "--list", "claude/x"), "")
 
 
 class CardAdd(Base):
