@@ -527,18 +527,31 @@ export default class Spaces extends View {
     for (const k of all) if (k.parent && k.state === "live") (kids.get(k.parent) ?? kids.set(k.parent, []).get(k.parent)).push(k);
     const trees = new Map(every.map((a) => [a.address, this.tree(kids, a.address)]));
     const nested = new Set([...trees.values()].flatMap((subs) => subs.map((s) => s.t.address)));
-    const list = every.filter((a) => a.pinned || !nested.has(a.address));
+    // Terminal panes that aren't agents (a plain shell, an editor) get rows too, shaped like agents.
+    const spaceOf = new Map(spaces().flatMap((s) => s.tabs.map((tab) => [tab.id, s.id])));
+    const pinLabel = new Map(all.map((x) => [x.address, x.labels?.["herdr.pinned"]]));
+    const plain = panes().filter((p) => p.terminal && !listed.has(p.terminal) && !nested.has(p.terminal)).map((p) => {
+      const pin = pinLabel.get(p.terminal);
+      return { address: p.terminal, pane: p.pane, space: spaceOf.get(p.tab), tab: p.tab, status: null, since: null, app: p.app,
+        program: p.program, title: p.title, pane_name: p.name, seq: 0, pinned: Boolean(pin) && pin !== "false" && pin !== "0", focused: p.focused, plain: true };
+    });
+    for (const a of plain) trees.set(a.address, this.tree(kids, a.address));
+    const list = [...every.filter((a) => a.pinned || !nested.has(a.address)), ...plain];
     const kidRank = (k) => { const s = kidStatus(k, listed); return RANK[s === "done" ? "idle" : s] ?? 0; };
     const urgency = new Map(list.map((a) => [a.address, Math.max(RANK[a.status] ?? 0, ...trees.get(a.address).map((s) => kidRank(s.t)))]));
-    const tabCounts = new Map();
-    for (const a of list) tabCounts.set(a.tab, (tabCounts.get(a.tab) ?? 0) + 1);
+    // An agent counts only agents (as before); a plain terminal counts every row in its tab.
+    const tabCounts = new Map(), rowCounts = new Map();
+    for (const a of list) {
+      rowCounts.set(a.tab, (rowCounts.get(a.tab) ?? 0) + 1);
+      if (!a.plain) tabCounts.set(a.tab, (tabCounts.get(a.tab) ?? 0) + 1);
+    }
     const leads = leadPanes(panes());
     const tabs = new Map(spaces().flatMap((s) => s.tabs).map((tab) => [tab.id, tab]));
     // A title the agent's hook keeps fresh beats the one it set at start, but not a tab someone named.
     const fresh = new Map(all.map((x) => [x.address, x.labels?.["claude.title"]]));
     const names = new Map(list.map((a) => {
       const tab = tabs.get(a.tab);
-      const many = tabCounts.get(a.tab) > 1;
+      const many = (a.plain ? rowCounts : tabCounts).get(a.tab) > 1;
       const label = fresh.get(a.address) && !(tab?.named && !many) ? fresh.get(a.address)
         : tab ? tabTitle(many ? { ...tab, named: false } : tab, many ? a : leads.get(a.tab)) : (a.title || a.program?.name || "");
       // An automatic tab number says nothing: the program's name instead.
@@ -558,7 +571,7 @@ export default class Spaces extends View {
   // Agent navigation (agent.next) follows the rows: those in view first, then the ones
   // under a folded machine or behind "Show older spaces".
   publishOrder(rows, hidden = []) {
-    const of = (list) => list.flatMap((r) => (this.ag.bySpace.get(r.w.id) ?? []).map((a) => a.address));
+    const of = (list) => list.flatMap((r) => (this.ag.bySpace.get(r.w.id) ?? []).filter((a) => !a.plain).map((a) => a.address));
     const open = (r) => !this.folded.has(r.w.machine ?? null);
     setAgentOrder([...of(rows.filter(open)), ...of(rows.filter((r) => !open(r))), ...of(hidden)]);
   }
@@ -667,7 +680,7 @@ export default class Spaces extends View {
         .on_click(() => run("pane.focus", { pane: a.pane }))
         .on_mouse_down("right", this.agentMenu(a))
         .when(Boolean(pic), (el) => el.child(pic))
-        .child(div().flex_1().min_w(0).truncate().text_color(a.status === "idle" && !a.focused ? t.muted : t.foreground).child(names.get(a.address)))
+        .child(div().flex_1().min_w(0).truncate().text_color((a.status === "idle" || a.plain) && !a.focused ? t.muted : t.foreground).child(names.get(a.address)))
         .when(Boolean(machine), (el) => el.child(div().flex_none().text_size(10).text_color(t.dim).child(machine)))
         .when(kids.length > 0, (el) => el.child(fold))
         .when(this.hovered === a.address, (el) => el.child(pin))
