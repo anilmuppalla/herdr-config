@@ -8,7 +8,7 @@
   "sounds": {
     "enabled": true
   },
-  "font": "JetBrains Mono",
+  "font": "Geist Mono",
   "font_size": 16.0,
   "font_weight": 100,
   "font_ligatures": false,
