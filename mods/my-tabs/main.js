@@ -45,7 +45,6 @@ function panelItems() {
     { id: "prs", label: "PRs", icon: "mods/my-prs/prs.svg" },
     { id: "sources", label: "Sources", icon: "mods/my-sources/link.svg" },
     { id: "schedules", label: "Schedules", icon: "mods/my-schedules/clock.svg" },
-    { id: "tasks", label: "Tasks", icon: "mods/my-tasks/tasks.svg" },
   ].filter(Boolean);
 }
 
