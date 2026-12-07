@@ -1,0 +1,7 @@
+{
+  "place": "none",
+  "title": "Tasks",
+  "palette": [
+    { "title": "Agent tasks", "command": "mod.open", "args": { "name": "my-tasks" }, "words": "board daemon needs you attention" }
+  ]
+}

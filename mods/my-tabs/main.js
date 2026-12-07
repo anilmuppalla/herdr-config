@@ -1,6 +1,6 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
-import { spaces, panes, run, openOverlay, theme, window, shared, setShared, layout, settings, terminals, props, hc } from "herdr";
+import { spaces, panes, run, openOverlay, theme, window, shared, setShared, layout, settings, terminals, props } from "herdr";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -45,8 +45,7 @@ function panelItems() {
     { id: "prs", label: "PRs", icon: "mods/my-prs/prs.svg" },
     { id: "sources", label: "Sources", icon: "mods/my-sources/link.svg" },
     { id: "schedules", label: "Schedules", icon: "mods/my-schedules/clock.svg" },
-    { id: "board", label: "Board", icon: "mods/my-board/board.svg" },
-    { id: "global", label: "Orchestrator", icon: "mods/my-board/global.svg" },
+    { id: "tasks", label: "Tasks", icon: "mods/my-tasks/tasks.svg" },
   ].filter(Boolean);
 }
 
@@ -66,18 +65,6 @@ function closePanel() {
   run("layout.hide", { id: "panel-body" });
   run("layout.resize", { id: "panel", px: RAIL_PX });
   run("layout.resize", { id: "panel-head", weight: 1 });
-}
-
-// Kills the global orchestrator's terminal (labelled herdr.global by my-board's watcher).
-// The watcher then relaunches it, and launch.sh resumes the saved session.
-function killOrchestrator(t) {
-  return div().id("panel-global-kill").text_color(t.dim).hover(s => s.text_color(t.foreground)).tooltip("Kill orchestrator session")
-    .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-    .on_click((_e, cx) => {
-      cx.stop_propagation();
-      for (const x of terminals()) if (x.state === "live" && x.labels?.["herdr.global"]) hc(["kill", x.address]);
-    })
-    .child(svg("mods/pane/close.svg").size(12));
 }
 
 export default class Tabs extends View {
@@ -100,8 +87,7 @@ export default class Tabs extends View {
         .hover(s => s.bg(t.hover)).tooltip(label)
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .on_click(() => on ? closePanel() : openPanel(id))
-        .child(svg(icon).size(14)).when(open, el => el.child(label))
-        .when(on && id === "global", el => el.child(killOrchestrator(t)));
+        .child(svg(icon).size(14)).when(open, el => el.child(label));
     };
     const list = panelItems();
     // Like the left sidebar's button: folds the panel to its rail, or opens the last panel shown.
