@@ -49,6 +49,9 @@ PREVIEW_CHECK_RE = re.compile(r"\b(vercel|netlify|chromatic|storybook|preview)\b
 GITHUB_REMOTE_RE = re.compile(
     r"(?:git@github\.com:|https?://(?:[^@]+@)?github\.com/|ssh://git@github\.com/)([\w.-]+)/([\w.-]+?)(?:\.git)?/?$"
 )
+GITHUB_PR_REF_RE = re.compile(
+    r"(?:https?://github\.com/([\w.-]+)/([\w.-]+)/pull/(\d+)|^([\w.-]+/[\w.-]+)#(\d+)$)"
+)
 ACTIONS_URL_RE = re.compile(r"/actions/runs/(\d+)/job/(\d+)")
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 TIMESTAMP_PREFIX_RE = re.compile(r"^(?:[^\t]+\t){0,2}\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s*")
@@ -222,6 +225,19 @@ def parse_github_repo(remote_url: str | None) -> str | None:
     if not m:
         return None
     return f"{m.group(1)}/{m.group(2)}"
+
+
+def parse_pr_ref(ref: str) -> tuple[str, int] | None:
+    """Parse a GitHub PR URL or `owner/repo#number` into `(repo, number)`."""
+    s = (ref or "").strip()
+    m = GITHUB_PR_REF_RE.search(s)
+    if not m:
+        return None
+    if m.group(1) and m.group(2) and m.group(3):
+        return f"{m.group(1)}/{m.group(2)}", int(m.group(3))
+    if m.group(4) and m.group(5):
+        return m.group(4), int(m.group(5))
+    return None
 
 
 def _terminal_agent_and_state(t: dict[str, Any]) -> tuple[str | None, str | None]:
@@ -1064,6 +1080,67 @@ def set_pr_watch_paused(store: Any, pr_key_or_num: str, paused: bool) -> dict[st
     return {"pr_key": row["pr_key"], "paused": paused, "state": new_state}
 
 
+def watch_pr(
+    store: Any,
+    pr_ref: str,
+    *,
+    terminal: str | None = None,
+    fetch_pr_fn: Callable[[str, int], dict[str, Any]] = gh_fetch_pr_details,
+) -> dict[str, Any]:
+    """Start (or resume) watching a PR by URL or `owner/repo#number`."""
+    parsed = parse_pr_ref(pr_ref)
+    if parsed:
+        repo, number = parsed
+        pr_key = f"{repo}#{number}"
+    else:
+        existing = get_pr_watch(store, pr_ref)
+        if not existing:
+            raise ValueError(f"invalid PR URL or key: {pr_ref!r}")
+        repo, number, pr_key = existing["repo"], int(existing["number"]), existing["pr_key"]
+
+    existing = get_pr_watch(store, pr_key)
+    if existing:
+        updates: dict[str, Any] = {"paused": 0}
+        if existing["state"] in ("paused", "closed"):
+            updates["state"] = "watching"
+        if terminal and not existing.get("terminal"):
+            updates["terminal"] = terminal
+        upsert_pr_watch(store, pr_key, **updates)
+        return {"pr_key": pr_key, "watched": True, "paused": False, "state": updates.get("state", existing["state"])}
+
+    details = fetch_pr_fn(repo, number)
+    ev = parse_pr_evaluation(
+        details,
+        watch_reviews=is_pr_watch_reviews_enabled(store),
+        watch_comments=is_pr_watch_comments_enabled(store),
+    )
+    state = "closed" if ev["pr_state"] != "OPEN" else ("green" if ev["is_green"] else "watching")
+    upsert_pr_watch(
+        store,
+        pr_key,
+        repo=repo,
+        number=number,
+        url=ev["url"] or f"https://github.com/{repo}/pull/{number}",
+        title=ev["title"] or f"PR #{number}",
+        branch=ev["branch"] or "",
+        base_branch=ev["base_branch"],
+        worktree=None,
+        terminal=terminal,
+        head_sha=ev["head_sha"],
+        state=state,
+        is_draft=1 if ev["is_draft"] else 0,
+        mergeable=ev["mergeable"],
+        merge_state=ev["merge_state"],
+        checks_summary=ev["checks_summary"],
+        review_summary=ev["review_summary"],
+        last_issue_fingerprint=ev["issue_fingerprint"],
+        paused=0,
+        summary=summarize_issues(ev),
+        last_checked_at=_now_ms(),
+    )
+    return {"pr_key": pr_key, "watched": True, "paused": False, "state": state}
+
+
 def reset_pr_watch(store: Any, pr_key_or_num: str) -> dict[str, Any]:
     row = get_pr_watch(store, pr_key_or_num)
     if not row:
@@ -1616,6 +1693,162 @@ def _run_pr_watch_unlocked(
                 "summary": summary,
             }
         )
+
+    # Also include explicitly-watched PRs whose bound terminal is live even if not on a matching worktree branch.
+    live_by_addr = {t["address"]: t for t in terminals if _is_local_agent(t)}
+    explicit_targets: list[dict[str, Any]] = []
+    for row in list_pr_watches(store, include_closed=False):
+        if row["pr_key"] in seen_keys:
+            continue
+        if not _pr_matches_filter(row["repo"], int(row["number"]), pr_filter):
+            continue
+        term_addr = row.get("terminal")
+        if terminal_filter and term_addr != terminal_filter:
+            continue
+        if not term_addr or term_addr not in live_by_addr:
+            continue
+        t = live_by_addr[term_addr]
+        app, st = _terminal_agent_and_state(t)
+        explicit_targets.append(
+            {
+                "repo": row["repo"],
+                "number": int(row["number"]),
+                "branch": row.get("branch") or "",
+                "worktree": row.get("worktree") or "",
+                "head_sha": "",
+                "terminal": term_addr,
+                "busy_reason": f"agent {term_addr} is {st}" if st in ("working", "blocked") else None,
+            }
+        )
+
+    for target in explicit_targets:
+        repo = target["repo"]
+        number = target["number"]
+        pr_key = f"{repo}#{number}"
+        seen_keys.add(pr_key)
+        existing = get_pr_watch(store, pr_key)
+        owner_addr = target["terminal"]
+        busy_reason = target["busy_reason"]
+        try:
+            details = fetch_pr_fn(repo, number)
+        except Exception as e:
+            err = f"{pr_key}: {e}"
+            errors.append(err)
+            if not dry_run and existing:
+                upsert_pr_watch(store, pr_key, last_error=str(e)[:300], last_checked_at=now)
+            results.append({"pr_key": pr_key, "terminal": owner_addr, "action": "error", "error": str(e)})
+            continue
+
+        pr_reviews_on = eff_watch_reviews and (bool(existing.get("watch_reviews", 1)) if existing else True)
+        pr_comments_on = eff_watch_comments and (bool(existing.get("watch_comments", 1)) if existing else True)
+        handled_comments = _parse_handled_comments((existing or {}).get("handled_comment_ids"))
+        ev = parse_pr_evaluation(
+            details,
+            watch_reviews=pr_reviews_on,
+            watch_comments=pr_comments_on,
+            handled_comments=handled_comments,
+        )
+        summary = summarize_issues(ev)
+        paused = bool((existing or {}).get("paused"))
+        if ev["pr_state"] != "OPEN":
+            if not dry_run:
+                upsert_pr_watch(store, pr_key, state="closed", summary=f"PR {ev['pr_state'].lower()}", last_checked_at=now)
+            results.append({"pr_key": pr_key, "terminal": owner_addr, "action": "closed", "summary": ev["pr_state"]})
+            continue
+        if paused and not force:
+            if not dry_run:
+                upsert_pr_watch(
+                    store,
+                    pr_key,
+                    head_sha=ev["head_sha"],
+                    checks_summary=ev["checks_summary"],
+                    review_summary=ev["review_summary"],
+                    state="paused",
+                    summary=summary,
+                    last_checked_at=now,
+                )
+            results.append({"pr_key": pr_key, "terminal": owner_addr, "action": "paused", "summary": summary})
+            continue
+        if ev["is_green"]:
+            if not dry_run:
+                upsert_pr_watch(
+                    store,
+                    pr_key,
+                    head_sha=ev["head_sha"],
+                    checks_summary=ev["checks_summary"],
+                    review_summary=ev["review_summary"],
+                    state="green",
+                    green_notified_sha=ev["head_sha"],
+                    summary=summary,
+                    last_checked_at=now,
+                )
+            results.append({"pr_key": pr_key, "terminal": owner_addr, "action": "green", "summary": summary})
+            continue
+        if not ev["has_actionable"]:
+            st = "pending" if ev["pending_checks"] or ev["mergeable_unknown"] or ev.get("checks_starting") else "watching"
+            if not dry_run:
+                upsert_pr_watch(
+                    store,
+                    pr_key,
+                    head_sha=ev["head_sha"],
+                    checks_summary=ev["checks_summary"],
+                    review_summary=ev["review_summary"],
+                    state=st,
+                    summary=summary,
+                    last_checked_at=now,
+                )
+            results.append({"pr_key": pr_key, "terminal": owner_addr, "action": st, "summary": summary})
+            continue
+        prev_sha = (existing or {}).get("last_notified_sha")
+        prev_fp = (existing or {}).get("last_notified_fingerprint")
+        if not force and prev_fp and ev["issue_fingerprint"] == prev_fp and prev_sha == ev["head_sha"]:
+            if not dry_run:
+                upsert_pr_watch(store, pr_key, state="notified", summary=summary, last_checked_at=now)
+            results.append({"pr_key": pr_key, "terminal": owner_addr, "action": "deduped", "summary": summary})
+            continue
+        if busy_reason and not dry_run:
+            upsert_pr_watch(store, pr_key, state="action_needed", summary=summary, last_checked_at=now)
+            results.append({"pr_key": pr_key, "terminal": owner_addr, "action": "deferred_busy", "why": busy_reason, "summary": summary})
+            continue
+        next_total = int((existing or {}).get("total_rounds") or 0) + 1
+        job_logs = {}
+        for check in ev["failed_checks"][:MAX_FAILED_LOG_JOBS]:
+            snippet = fetch_log_fn(repo, check)
+            if snippet:
+                job_logs[check["name"]] = snippet
+        message = build_agent_message(repo, number, ev, job_logs=job_logs, round_num=next_total)
+        if dry_run:
+            results.append({"pr_key": pr_key, "terminal": owner_addr, "action": "would_notify", "summary": summary, "message": message})
+            continue
+        try:
+            sender(owner_addr, message)
+        except Exception as e:
+            err = f"hc send {owner_addr} failed: {e}"
+            errors.append(err)
+            upsert_pr_watch(store, pr_key, state="action_needed", last_error=err[:300], last_checked_at=now)
+            results.append({"pr_key": pr_key, "terminal": owner_addr, "action": "send_failed", "error": err})
+            continue
+        next_handled = dict(handled_comments)
+        for cm in ev.get("actionable_comments") or []:
+            if cm.get("id"):
+                next_handled[cm["id"]] = cm.get("updated_at") or ""
+        upsert_pr_watch(
+            store,
+            pr_key,
+            head_sha=ev["head_sha"],
+            checks_summary=ev["checks_summary"],
+            review_summary=ev["review_summary"],
+            last_issue_fingerprint=ev["issue_fingerprint"],
+            state="notified",
+            last_notified_sha=ev["head_sha"],
+            last_notified_fingerprint=ev["issue_fingerprint"],
+            last_notified_at=now,
+            handled_comment_ids=next_handled,
+            total_rounds=next_total,
+            summary=f"Notified (round {next_total}) · {summary}",
+            last_checked_at=now,
+        )
+        results.append({"pr_key": pr_key, "terminal": owner_addr, "action": "notified", "round": next_total, "summary": summary})
 
     # Check previously watched PRs that are no longer tied to a live session -> mark closed if merged/closed.
     if not pr_filter and not terminal_filter and not dry_run:

@@ -17,9 +17,11 @@ from herdr_pr_watch import (
     get_pr_watch,
     parse_github_repo,
     parse_pr_evaluation,
+    parse_pr_ref,
     pr_watch_status,
     reset_pr_watch,
     set_pr_watch_paused,
+    watch_pr,
 )
 from herdr_tasks import Store, board
 
@@ -174,6 +176,9 @@ class PrWatchHelpersTest(unittest.TestCase):
         self.assertEqual(parse_github_repo("ssh://git@github.com/owner/repo"), "owner/repo")
         self.assertIsNone(parse_github_repo("git@gitlab.com:owner/repo.git"))
         self.assertIsNone(parse_github_repo(""))
+        self.assertEqual(parse_pr_ref("https://github.com/suno-ai/glockenspiel/pull/71687"), ("suno-ai/glockenspiel", 71687))
+        self.assertEqual(parse_pr_ref("suno-ai/glockenspiel#71687"), ("suno-ai/glockenspiel", 71687))
+        self.assertIsNone(parse_pr_ref("not-a-pr"))
 
     def test_clean_review_body_strips_bot_chrome(self) -> None:
         raw = (
@@ -566,6 +571,20 @@ class PrWatchLoopTest(unittest.TestCase):
         self.assertEqual(r["results"][0]["action"], "notified")
         self.assertEqual(len(sent), 1)
         self.assertIn("owner command", sent[0][1])
+
+    def test_watch_pr_adds_and_resumes_by_url(self) -> None:
+        payload = _make_pr_payload(number=999, contexts=[_check_run("ci", conclusion="SUCCESS")])
+        res = watch_pr(
+            self.store,
+            "https://github.com/suno-ai/glockenspiel/pull/999",
+            terminal="t1g1",
+            fetch_pr_fn=lambda repo, num: payload,
+        )
+        self.assertTrue(res["watched"])
+        self.assertEqual(res["pr_key"], "suno-ai/glockenspiel#999")
+        set_pr_watch_paused(self.store, "suno-ai/glockenspiel#999", True)
+        res2 = watch_pr(self.store, "suno-ai/glockenspiel#999", fetch_pr_fn=lambda *_: self.fail("should reuse existing row"))
+        self.assertFalse(res2["paused"])
 
 
 if __name__ == "__main__":

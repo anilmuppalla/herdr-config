@@ -52,6 +52,7 @@ from herdr_pr_watch import (
     pr_watch_status,
     reset_pr_watch,
     set_pr_watch_paused,
+    watch_pr,
 )
 from herdr_workers import (
     ask_neon_unblock,
@@ -1496,6 +1497,10 @@ def main(argv: list[str] | None = None) -> None:
     p_pr_resume = pr_sub.add_parser("resume", help="Resume auto-notifications for a PR")
     p_pr_resume.add_argument("pr", help="PR number or owner/repo#number")
 
+    p_pr_watch = pr_sub.add_parser("watch", help="Start watching a PR by URL or owner/repo#number")
+    p_pr_watch.add_argument("pr", help="PR URL or owner/repo#number")
+    p_pr_watch.add_argument("--terminal", default=None, help="Optional Herdr terminal address to notify")
+
     p_pr_reset = pr_sub.add_parser("reset", help="Reset dedup & round counters for a PR")
     p_pr_reset.add_argument("pr", help="PR number or owner/repo#number")
 
@@ -1566,6 +1571,11 @@ def main(argv: list[str] | None = None) -> None:
             try:
                 print(json.dumps(set_pr_watch_paused(store, args.pr, False)))
             except ValueError as e:
+                raise SystemExit(str(e))
+        elif pr_cmd == "watch":
+            try:
+                print(json.dumps(watch_pr(store, args.pr, terminal=args.terminal)))
+            except (ValueError, RuntimeError) as e:
                 raise SystemExit(str(e))
         elif pr_cmd == "reset":
             try:
