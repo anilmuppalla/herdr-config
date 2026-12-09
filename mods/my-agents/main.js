@@ -208,19 +208,15 @@ export default class Agents extends View {
     return RANK[a.status] ?? 0;
   }
 
-  // props().sortMenu "activity": my-sidebar's Activity tasks, with "By status" first and its own key.
   sortMenu(t) {
-    const activity = props().sortMenu === "activity";
-    const key = activity ? "activity.sort" : "agents.sort";
-    const sorts = activity ? [{ id: "status", label: "Grouped by status", icon: "circle-check" }, ...SORTS] : SORTS;
-    const on = (sorts.find((s) => s.id === shared(key)) ?? sorts[0]).id;
+    const on = sortOf().id;
     return v_flex()
       .w_full()
       .p(5)
       .bg(t.popover)
       .text_size(12.8)
-      .child(div().px(8).pt(4).pb(6).text_size(11).text_color(t.dim).child(activity ? "Sort tasks" : "Sort agents"))
-      .children(sorts.map((s) => h_flex()
+      .child(div().px(8).pt(4).pb(6).text_size(11).text_color(t.dim).child("Sort agents"))
+      .children(SORTS.map((s) => h_flex()
         .id(`sort-${s.id}`)
         .h(31)
         .px(8)
@@ -230,7 +226,7 @@ export default class Agents extends View {
         .text_color(t.foreground)
         .hover((el) => el.bg(t.hover))
         .on_click(() => {
-          setShared(key, s.id);
+          setShared("agents.sort", s.id);
           closeOverlay(props().overlay);
         })
         .child(svg(`mods/workspace-chrome/${s.icon}.svg`).size(14).flex_none().text_color(t.muted))

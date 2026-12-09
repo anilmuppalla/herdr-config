@@ -1,11 +1,11 @@
-// The sidebar's one list, in two modes (the switch at its top).
-// Spaces: stable colored avatars, worktrees under their checkout, grouped by machine
+// The sidebar's one list. Spaces: stable colored avatars, worktrees under their checkout, grouped by machine
 // when more than one is known, and under each space the agents in it. After a space's
 // name, the repo its first terminal is in now, only where unusual: branch, ahead/behind.
 // Click to switch, right-click for its menu, drag to reorder. The sort (my-agents' menu,
 // `agents.sort`) orders the spaces: as arranged, most urgent agent first, or last updated.
 // Pinned spaces and pinned agents leave their place for a Pinned card at the top.
-// Activity: agent sessions as tasks (`tasks/herdr-task board-data`), by what they need from Anil.
+// Agent sessions as tasks (`tasks/herdr-task board-data`): under an agent that needs Anil, why;
+// at the bottom, what finished today, to jump to or reopen.
 // Spaces and git come from spaces-pr, agent rows from my-agents.
 
 import { View, div, image, svg } from "gpui-kit";
@@ -134,9 +134,6 @@ const agentKind = (a) => {
   return k.includes("claude") ? "claude" : k.includes("codex") ? "codex" : null;
 };
 const SORT_ICON = { priority: "clock", grouped: "layers", recent: "monitor" };
-// Activity's own sort (my-agents' menu, `activity.sort`): by status (the default), or the spaces' three.
-const ACTIVITY_ICON = { status: "circle-check", ...SORT_ICON };
-const activitySort = () => (shared("activity.sort") in ACTIVITY_ICON ? shared("activity.sort") : "status");
 const sortId = () => (shared("agents.sort") in SORT_ICON ? shared("agents.sort") : "priority");
 // A space is older when nothing in it needs a look and its agents last changed this long ago.
 const OLDER_MS = 7 * 86400000;
@@ -185,7 +182,6 @@ export default class Spaces extends View {
     try { this.folded = new Set(JSON.parse(localStorage.getItem("machines.folded") ?? "[]")); } catch { this.folded = new Set(); }
     this.anchoring = {}; // pinned space -> when its Home tab was asked for
     this.leaving = {}; // selected Home tab -> when it was first seen selected, when we last moved off it
-    this.mode = localStorage.getItem("mode") === "activity" ? "activity" : "spaces";
     this.showOlder = false;
     this.foldedAgents = new Set(); // agents whose sub-agents are folded away
     this.hovered = null; // the agent row under the pointer: it shows the pin and end buttons
@@ -193,7 +189,7 @@ export default class Spaces extends View {
     this.tasks = [];
     this.health = null;
     this.tasksError = null;
-    this.open = new Set(); // Activity sections opened: "done"
+    this.open = new Set(); // task lists opened: "done"
     this.waking = new Set();
     this.tasksShown = "";
     this.servers = {}; // terminal address -> [{ port, name, pid, ports }]
@@ -793,6 +789,10 @@ export default class Spaces extends View {
         .when(this.hovered !== a.address && Boolean(a.pinned), (el) => el.child(svg("mods/workspace-chrome/pin.svg").size(11).flex_none().text_color(t.dim)))
         .when(this.hovered !== a.address && Boolean(a.since), (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(age(a.since))))
         .when(a.status === "blocked", (el) => el.child(this.status(t, a.status)));
+      // Why its task needs Anil, under the name; row and line stay one element so list positions hold.
+      const why = this.tasks.find((x) => x.terminal === a.address && x.needs_you)?.needs_you;
+      const first = why ? v_flex().flex_none().child(row)
+        .child(div().flex_none().pl(52).pr(8).pb(4).text_size(11.5).truncate().text_color(t.blocked).child(why)) : row;
       const subs = (open ? kids : []).map((s) => {
         const k = s.t;
         const kstatus = kidStatus(k, listed);
@@ -811,7 +811,7 @@ export default class Spaces extends View {
           .when(ksv.length > 0, (el) => el.child(div().ml(6).child(this.serverBadge(t, k.address, ksv))))
           .when(kstatus === "blocked", (el) => el.child(this.status(t, kstatus, true)));
       });
-      return [row, ...subs];
+      return [first, ...subs];
     });
   }
 
@@ -877,16 +877,12 @@ export default class Spaces extends View {
     });
   }
 
-  taskGroups() {
+  // Tasks finished today (not waiting on Anil), newest first.
+  doneToday() {
     const today = new Date();
     today.setHours(0, 0, 0, 0);
-    const newest = (a, b) => (b.updated_at ?? 0) - (a.updated_at ?? 0);
-    const rest = this.tasks.filter((x) => !x.needs_you);
-    return {
-      needs: this.tasks.filter((x) => x.needs_you).sort(newest),
-      running: rest.filter((x) => x.status === "working").sort(newest),
-      done: rest.filter((x) => x.status === "done" && (x.done_at ?? 0) >= today.getTime()).sort(newest),
-    };
+    return this.tasks.filter((x) => !x.needs_you && x.status === "done" && (x.done_at ?? 0) >= today.getTime())
+      .sort((a, b) => (b.done_at ?? 0) - (a.done_at ?? 0));
   }
 
   daemonText() {
@@ -895,7 +891,7 @@ export default class Spaces extends View {
     return this.health.summary;
   }
 
-  // Two lines: the title and its age, then what it needs or is doing and its stage.
+  // Two lines: the title, its space and age, then what it needs or is doing and its stage.
   taskRow(task, t, titles, live) {
     const opens = live.has(task.terminal) || task.resumable;
     const color = task.needs_you ? t.blocked : task.status === "done" ? t.done
@@ -909,76 +905,27 @@ export default class Spaces extends View {
         .child(div().size(8).rounded(4).flex_none().bg(color ?? t.dim))
         .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).when(Boolean(task.needs_you), (el) => el.font_semibold()).child(task.title))
         .when(sv.length > 0, (el) => el.child(this.serverBadge(t, `task-${task.id}`, sv)))
+        .when(Boolean(task.space), (el) => el.child(this.spaceTag(t, task.space)))
         .child(div().flex_none().text_size(11).text_color(t.dim).child(when ? age(when) : "")))
       .child(h_flex().gap(8).items_center().pl(16).text_size(11.5)
         .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(doing))
         .child(div().flex_none().text_color(t.dim).child(STAGE[task.status] ?? task.status)));
   }
 
-  activity(t) {
-    const g = this.taskGroups();
+  // Done today, at the bottom of the list: a count, opened by a click.
+  doneRows(t) {
+    const tasks = this.doneToday();
+    if (!tasks.length) return [];
+    const on = this.open.has("done");
     const titles = new Map(panes().filter((p) => p.terminal).map((p) => [p.terminal, p.title]));
     const live = new Set(terminals().filter((x) => x.state === "live").map((x) => x.address));
-    const head = (label, n, color) => h_flex().flex_none().px(8).pt(10).pb(2).gap(6).items_center().text_size(11).font_medium()
-      .child(div().text_color(color ?? t.dim).child(label)).child(div().text_color(t.dim).child(String(n)));
-    const shown = (label, tasks, color) => (tasks.length ? [head(label, tasks.length, color), ...tasks.map((x) => this.taskRow(x, t, titles, live))] : []);
-    // Done today: a count, opened by a click.
-    const folded = (key, label, tasks) => {
-      if (!tasks.length) return [];
-      const on = this.open.has(key);
-      return [h_flex().id(`act-${key}`).flex_none().h(30).px(8).gap(6).items_center().rounded(8).text_size(12).text_color(t.muted)
-        .cursor_pointer().hover((s) => s.bg(t.hover))
-        .on_click((_e, cx) => { on ? this.open.delete(key) : this.open.add(key); cx.notify(); })
-        .child(div().flex_1().child(label)).child(div().text_color(t.dim).child(String(tasks.length)))
-        .child(svg(`mods/workspace-chrome/chevron-${on ? "down" : "right"}.svg`).size(11).flex_none().text_color(t.dim)),
-      ...(on ? tasks.map((x) => this.taskRow(x, t, titles, live)) : [])];
-    };
-    // Status: a section each. Otherwise the open tasks are one list, as the spaces sort them:
-    // priority (needs you first), grouped under their space in the sidebar's order, or newest first.
-    const sort = activitySort();
-    const open = [...g.needs, ...g.running];
-    const newest = (a, b) => (b.updated_at ?? 0) - (a.updated_at ?? 0);
-    const urgent = (a, b) => Boolean(b.needs_you) - Boolean(a.needs_you) || newest(a, b);
-    let list;
-    if (sort === "status") list = [...shown("Needs you", g.needs, t.blocked), ...shown("Running", g.running)];
-    else if (sort === "grouped") {
-      const at = new Map(this.ordered().map((r, i) => [r.w.id, i]));
-      const names = new Map(spaces().map((w) => [w.id, w.name]));
-      const bySpace = new Map();
-      for (const x of open) {
-        const id = at.has(x.space) ? x.space : null;
-        bySpace.set(id, [...(bySpace.get(id) ?? []), x]);
-      }
-      list = [...bySpace.keys()].sort((a, b) => (at.get(a) ?? Infinity) - (at.get(b) ?? Infinity))
-        .flatMap((id) => shown(id ? names.get(id) : "Other", bySpace.get(id).sort(urgent)));
-    } else list = open.sort(sort === "recent" ? newest : urgent).map((x) => this.taskRow(x, t, titles, live));
-    const rows = [...list, ...folded("done", "Done today", g.done)];
-    const bad = this.tasksError || this.health?.ok === false;
-    return v_flex().flex_1().min_h(0)
-      .child(h_flex().flex_none().h(31).pl(16).pr(10).items_center().justify_between().text_size(11.5).text_color(t.dim)
-        .child("Activity")
-        .child(div().id("activity-sort").size(26).flex_none().flex().items_center().justify_center().rounded(6).hover((s) => s.bg(t.hover).text_color(t.foreground))
-          .tooltip("Sort tasks").on_click(() => openOverlay({ mod: "my-agents", kind: "popup", width: 200, height: 172, props: { sortMenu: "activity" } }))
-          .child(svg(`mods/workspace-chrome/${ACTIVITY_ICON[sort]}.svg`).size(14))))
-      .child(v_flex().id("activity-list").flex_1().min_h(0).px(8).overflow_y_scrollbar()
-        .when(!rows.length && !this.tasksError, (el) => el.child(div().px(8).pt(10).text_size(12).text_color(t.dim).child("No agent tasks yet")))
-        .children(rows))
-      .child(h_flex().flex_none().h(30).px(16).gap(6).items_center()
-        .child(div().size(6).rounded(3).flex_none().bg(bad ? t.blocked : this.health ? (t.done ?? t.dim) : t.dim))
-        .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(this.daemonText())));
-  }
-
-  // The switch at the top: Spaces, or Activity with how many tasks need Anil.
-  modeSwitch(t) {
-    const needs = this.tasks.filter((x) => x.needs_you).length;
-    const tab = (id, label) => h_flex().id(`mode-${id}`).flex_1().h(24).rounded(6).gap(6).items_center().justify_center().text_size(12)
-      .text_color(this.mode === id ? t.foreground : t.dim)
-      .when(this.mode === id, (el) => el.bg(t.selected).font_medium())
-      .when(this.mode !== id, (el) => el.cursor_pointer().hover((s) => s.text_color(t.foreground)))
-      .on_click((_e, cx) => { this.mode = id; localStorage.setItem("mode", id); cx.notify(); })
-      .child(label)
-      .when(id === "activity" && needs > 0, (el) => el.child(div().px(5).h(15).rounded(8).bg(t.blocked).text_size(10).font_bold().text_color("#ffffff").flex().items_center().child(String(needs))));
-    return h_flex().flex_none().mx(8).mt(6).p(2).gap(2).rounded(8).bg(t.raised).child(tab("spaces", "Spaces")).child(tab("activity", "Activity"));
+    return [h_flex().id("act-done").flex_none().h(28).mt(6).px(8).gap(6).items_center().rounded(8).text_size(12).text_color(t.dim)
+      .cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .on_click((_e, cx) => { on ? this.open.delete("done") : this.open.add("done"); cx.notify(); })
+      .child(div().size(7).rounded(4).flex_none().bg(t.done ?? t.dim))
+      .child(div().flex_1().child("Done today")).child(div().child(String(tasks.length)))
+      .child(svg(`mods/workspace-chrome/chevron-${on ? "down" : "right"}.svg`).size(11).flex_none()),
+    ...(on ? tasks.map((x) => this.taskRow(x, t, titles, live)) : [])];
   }
 
   // The rows, under a header per machine once one isn't this computer.
@@ -1260,24 +1207,21 @@ export default class Spaces extends View {
       changed = true;
     }
     if (changed) setShared("space.colors", kept);
-    const activity = !collapsed && this.mode === "activity";
     this.readAgents();
     this.loose = new Set();
-    const list = activity ? [] : this.grouped(t, collapsed);
-    // Off the Spaces list, the spaces' bookkeeping (new ones shown, pinned first) and the agent order still run.
-    if (activity || collapsed) this.publishOrder(activity ? this.ordered() : spaces().map((w) => ({ w })));
+    const list = this.grouped(t, collapsed);
+    // On the rail the agent order still runs, in the model's order.
+    if (collapsed) this.publishOrder(spaces().map((w) => ({ w })));
     const sort = sortId();
     // Bring the active space into view when it, or its place in the list, changes; a row already in view stays put.
     const active = sp.find(p => p.active)?.id;
-    if (!activity && (active !== this.revealed || this.activeAt !== this.revealedAt)) {
+    if ((active !== this.revealed || this.activeAt !== this.revealedAt)) {
       this.revealed = active;
       this.revealedAt = this.activeAt;
       if (this.activeAt >= 0) this.scroll.scroll_to_item(this.activeAt);
     }
     return v_flex().size_full().min_h(0).bg(t.chrome).text_size(13)
-      .when(!collapsed, el => el.child(this.modeSwitch(t)))
-      .when(activity, el => el.child(this.activity(t)))
-      .when(!activity, el => el.child(h_flex().h(31).pl(16).pr(10).items_center().justify_between().text_size(11.5).text_color(t.dim)
+      .child(h_flex().h(31).pl(16).pr(10).items_center().justify_between().text_size(11.5).text_color(t.dim)
         .when(collapsed, el => el.pl(0).pr(0).justify_center())
         .when(!collapsed, el => el.child("Spaces"))
         .child(h_flex().gap(2).items_center()
@@ -1287,9 +1231,9 @@ export default class Spaces extends View {
           .when(!collapsed, el => el.child(div().id("space-browse").size(26).flex_none().flex().items_center().justify_center().rounded(6).hover(s => s.bg(t.hover).text_color(t.foreground))
             .tooltip("Browse worktrees").on_click(() => openOverlay({ mod: "claude-worktree", kind: "dialog", width: 560, height: 480, props: { action: "open" } })).child(svg("mods/workspace-chrome/git-branch.svg").size(14))))
           .child(div().id("space-new").size(26).flex_none().flex().items_center().justify_center().rounded(6).hover(s => s.bg(t.hover).text_color(t.foreground))
-            .tooltip("New worktree or space").on_click(() => openOverlay({ mod: "claude-worktree", kind: "dialog", width: 440, height: 320, props: { action: "new" } })).child(svg("mods/workspace-chrome/plus.svg").size(14))))))
+            .tooltip("New worktree or space").on_click(() => openOverlay({ mod: "claude-worktree", kind: "dialog", width: 440, height: 320, props: { action: "new" } })).child(svg("mods/workspace-chrome/plus.svg").size(14)))))
       // A 2px gap keeps a hovered or selected row's background off its neighbour's.
-      .when(!activity, el => el.child(v_flex().flex_1().min_h(0).px(collapsed ? 0 : 8).pb(14).gap(2).overflow_y_scrollbar().mode("always").track_scroll(this.scroll)
+      .child(v_flex().flex_1().min_h(0).px(collapsed ? 0 : 8).pb(14).gap(2).overflow_y_scrollbar().mode("always").track_scroll(this.scroll)
         // The window resizing shrinks this list and can push the active space out.
         .on_size_change((_size, cx) => { if (this.activeAt >= 0) { this.scroll.scroll_to_item(this.activeAt); cx.notify(); } })
         .on_mouse_up("left", (_e, cx) => { this.pressed = null; cx.notify(); })
@@ -1297,7 +1241,12 @@ export default class Spaces extends View {
         .when(!collapsed && (this.older > 0), el => el.child(h_flex().id("space-older").flex_none().h(28).px(8).rounded(8).items_center().text_size(12).text_color(t.dim)
           .cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
           .on_click((_e, cx) => { this.showOlder = !this.showOlder; cx.notify(); })
-          .child(this.showOlder ? "Hide older spaces" : `Show ${this.older} older ${this.older === 1 ? "space" : "spaces"}`)))))
+          .child(this.showOlder ? "Hide older spaces" : `Show ${this.older} older ${this.older === 1 ? "space" : "spaces"}`)))
+        .when(!collapsed, el => el.children(this.doneRows(t))))
+      // The task backend, only when it can't be read or reports a problem.
+      .when(!collapsed && Boolean(this.tasksError || this.health?.ok === false), el => el.child(h_flex().flex_none().h(30).px(16).gap(6).items_center()
+        .child(div().size(6).rounded(3).flex_none().bg(t.blocked))
+        .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(this.daemonText()))))
       .when(collapsed, el => el.child(h_flex().flex_none().h(28).items_center().justify_center()
         .child(div().id("sidebar-widen").text_size(13).text_color(t.dim).hover(s => s.text_color(t.foreground)).on_click(widenSidebar).child("»"))));
   }
