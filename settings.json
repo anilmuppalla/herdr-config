@@ -4,18 +4,18 @@
       "pane_gaps": "off"
     }
   },
-  "zoom": 1.0,
+  "zoom": 1,
   "sounds": {
     "enabled": true
   },
   "font": "Geist Mono",
-  "font_size": 16.0,
+  "font_size": 16,
   "font_weight": 100,
   "font_ligatures": false,
   "terminal_rtl": false,
-  "terminal_line_height": 1.0,
-  "terminal_cell_width": 1.0,
-  "terminal_scroll_speed": 1.0,
+  "terminal_line_height": 1,
+  "terminal_cell_width": 1,
+  "terminal_scroll_speed": 1,
   "ui_font": "Inter",
-  "minimum_contrast": 1.0
+  "minimum_contrast": 1
 }
