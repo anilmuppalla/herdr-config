@@ -184,6 +184,7 @@ export default class Spaces extends View {
     this.leaving = {}; // selected Home tab -> when it was first seen selected, when we last moved off it
     this.showOlder = false;
     this.foldedAgents = new Set(); // agents whose sub-agents are folded away
+    try { this.foldedSpaces = new Set(JSON.parse(localStorage.getItem("spaces.folded") ?? "[]")); } catch { this.foldedSpaces = new Set(); } // spaces whose agents are folded away
     this.hovered = null; // the agent row under the pointer: it shows the pin and end buttons
     this.loose = new Set(); // pinned agents of unpinned spaces: drawn in the Pinned card, not under their space
     this.tasks = [];
@@ -591,7 +592,7 @@ export default class Spaces extends View {
   // view, then the ones under a folded machine or behind "Show older spaces".
   publishOrder(rows, hidden = [], pinned = [], loose = []) {
     const of = (list) => list.flatMap((r) => this.spaceAgents(r.w.id).filter((a) => !a.plain).map((a) => a.address));
-    const open = (r) => !this.folded.has(r.w.machine ?? null);
+    const open = (r) => !this.folded.has(r.w.machine ?? null) && !this.foldedSpaces.has(r.w.id);
     setAgentOrder([...of(pinned), ...loose.filter((a) => !a.plain).map((a) => a.address),
       ...of(rows.filter(open)), ...of(rows.filter((r) => !open(r))), ...of(hidden)]);
   }
@@ -944,7 +945,7 @@ export default class Spaces extends View {
       .flatMap(([, list]) => list.filter((a) => a.pinned));
     this.loose = new Set(loose.map((a) => a.address));
     if (!collapsed) this.publishOrder(rows, hidden, pinned, loose);
-    const draw = (r, card = false) => (collapsed ? [this.compact(r, t)] : [this.row(r, t, card), ...this.agentRows(this.spaceAgents(r.w.id), t)]);
+    const draw = (r, card = false) => (collapsed ? [this.compact(r, t)] : [this.row(r, t, card), ...(this.foldedSpaces.has(r.w.id) ? [] : this.agentRows(this.spaceAgents(r.w.id), t))]);
     // The rows' elements, and where the active space's own row is among them. On the
     // rail a line closes the pinned spaces that start each group.
     const drawn = (list, card = false) => {
@@ -1106,6 +1107,23 @@ export default class Spaces extends View {
     const color = colors[w.id] ?? "ansi6";
     const fill = color.startsWith("#") ? color : (MARK[color] ?? t[color]);
     const done = merged(g);
+    // The fold chevron when it has agents; folded, their count too, colored by the most urgent.
+    const mine = this.spaceAgents(w.id);
+    const open = !this.foldedSpaces.has(w.id);
+    const top = mine.reduce((m, a) => ((RANK[a.status] ?? 0) > (RANK[m] ?? 0) ? a.status : m), null);
+    const fold = h_flex().id(`space-fold-${w.id}`).flex_none().h(18).px(3).gap(3).items_center().rounded(4).text_size(11)
+      .text_color(open ? t.dim : (t[top] ?? t.dim)).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .tooltip(open ? "Fold its agents" : "Show its agents")
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => {
+        cx.stop_propagation();
+        open ? this.foldedSpaces.add(w.id) : this.foldedSpaces.delete(w.id);
+        localStorage.setItem("spaces.folded", JSON.stringify([...this.foldedSpaces]));
+        cx.notify();
+      })
+      .child(svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`).size(11).flex_none())
+      .when(!open, (el) => el.child(String(mine.length)));
     return v_flex()
       .relative()
       .id(`space-${w.id}`)
@@ -1165,7 +1183,8 @@ export default class Spaces extends View {
           .child(div().flex_initial().flex_shrink(NAME_SHRINK).min_w(SIDE_MIN).truncate().text_color(done ? t.dim : t.foreground).child(w.name))
           .child(g ? this.gitTail(g, tree, w.name, t) : div().flex_1())
           .when(card && Boolean(w.machine), el => el.child(div().flex_none().text_size(10).text_color(t.dim).child(w.machine)))
-          .when((shared("space.pinned") ?? []).includes(w.id), el => el.child(svg("mods/workspace-chrome/pin.svg").size(11).flex_none().text_color(t.dim))),
+          .when((shared("space.pinned") ?? []).includes(w.id), el => el.child(svg("mods/workspace-chrome/pin.svg").size(11).flex_none().text_color(t.dim)))
+          .when(mine.length > 0, el => el.child(fold)),
       );
   }
 
