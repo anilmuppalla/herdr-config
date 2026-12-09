@@ -89,7 +89,7 @@ export default class MdView extends View {
     }
     if (reply) {
       page.child(div().text_size(14).text_color(t.foreground)
-        .child(TextView.markdown(`md-reply-${this.index}`, reply.text).selectable(true)));
+        .child(TextView.markdown(`md-reply-${this.index}-${reply.text.length}`, reply.text).selectable(true)));
     }
 
     return v_flex().id("my-md-view").track_focus(this.handle).size_full().bg(t.popover)
@@ -101,7 +101,7 @@ export default class MdView extends View {
         cx.stop_propagation();
       })
       .child(header)
-      .child(h_flex().id("md-scroll").flex_1().min_h(0).justify_center().items_start()
+      .child(h_flex().id(`md-scroll-${this.index}`).flex_1().min_h(0).justify_center().items_start()
         .overflow_y_scrollbar().child(page));
   }
 }

@@ -2,10 +2,12 @@
 
 Usage: replies.py <session id> [known size]
 Finds the session's transcript (Claude Code, cursor-agent or Codex) by its id and prints
-{"path", "size", "replies": [{"question", "text"}]}: one entry per prompt, holding the
-prompt and the last text the agent wrote in answer to it. When the file still has the
-known size it prints only {"path", "size"}, so the mod can poll cheaply. Prints {"error"}
-when no transcript has that id.
+{"path", "size", "replies": [{"question", "text"}]}. A reply is a message the agent
+wrote to the person and then stopped: progress notes written between tool calls are left
+out. `question` is the prompt before it, or null when the agent replied again without a
+new prompt in the transcript (Cursor doesn't record answers to its own questions).
+When the file still has the known size it prints only {"path", "size"}, so the mod can
+poll cheaply. Prints {"error"} when no transcript has that id.
 """
 
 import glob
@@ -22,6 +24,8 @@ PATTERNS = (
     "~/.codex/sessions/*/*/*/rollout-*-{id}.jsonl",
 )
 TEXT_TYPES = ("text", "input_text", "output_text")
+# Tool calls that hand the turn back to the person, so the text before them is a reply.
+ASK_TOOLS = ("AskQuestion",)
 USER_QUERY = re.compile(r"<user_query>\s*(.*?)\s*</user_query>", re.DOTALL)
 
 
@@ -33,14 +37,25 @@ def find_transcript(session):
 
 
 def message(row):
-    """(role, content) of a Claude, Cursor or Codex transcript row that is a message."""
+    """(role, content, final) of a Claude, Cursor or Codex transcript row that is a message.
+
+    `final` is false for an assistant message that is a progress note, not a reply.
+    """
     if row.get("isSidechain") or row.get("isMeta"):
         return None
     if row.get("type") == "response_item":  # Codex
         payload = row.get("payload") or {}
-        return (payload.get("role"), payload.get("content")) if payload.get("type") == "message" else None
-    role = row.get("type") if row.get("type") in ("user", "assistant") else row.get("role")  # Claude, else Cursor
-    return (role, (row.get("message") or {}).get("content")) if role in ("user", "assistant") else None
+        if payload.get("type") != "message":
+            return None
+        return payload.get("role"), payload.get("content"), payload.get("phase") != "commentary"
+    if row.get("type") in ("user", "assistant"):  # Claude: one row per content block
+        msg = row.get("message") or {}
+        return row["type"], msg.get("content"), msg.get("stop_reason") != "tool_use"
+    if row.get("role") in ("user", "assistant"):  # Cursor: text and tool calls in one row
+        content = (row.get("message") or {}).get("content")
+        tools = [b.get("name") for b in content or [] if isinstance(b, dict) and b.get("type") == "tool_use"]
+        return row["role"], content, all(name in ASK_TOOLS for name in tools)
+    return None
 
 
 def texts(content):
@@ -62,7 +77,7 @@ def question_of(content):
 
 
 def replies(path):
-    out, current = [], None
+    out, question = [], None
     with open(path) as f:
         for line in f:
             if '"user"' not in line and '"assistant"' not in line:
@@ -73,20 +88,14 @@ def replies(path):
                 continue
             if not found:
                 continue
-            role, content = found
+            role, content, final = found
             if role == "user":
-                question = question_of(content)
-                if question:
-                    current = {"question": question, "text": None}
-            elif role == "assistant":
+                question = question_of(content) or question
+            elif role == "assistant" and final:
                 text = "\n\n".join(texts(content)).strip()
-                if not text:
-                    continue
-                if current is None:
-                    current = {"question": None, "text": None}
-                if current["text"] is None:
-                    out.append(current)
-                current["text"] = text
+                if text:
+                    out.append({"question": question, "text": text})
+                    question = None
     return out
 
 
