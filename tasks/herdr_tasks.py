@@ -69,9 +69,10 @@ NEEDS = {
     "auth": "Needs you to log in",
 }
 # How each agent resumes a conversation, from the label or argv that names it.
+# Codex must run with --no-daemon so its commands stay inside hc (see `hc --skill`).
 RESUME = {
     "claude-code": lambda cid: ["claude", "--resume", cid],
-    "codex": lambda cid: ["codex", "resume", cid],
+    "codex": lambda cid: ["codex", "--no-daemon", "resume", cid],
     "cursor": lambda cid: ["cursor-agent", "--resume", cid],
 }
 
@@ -200,6 +201,13 @@ def is_agent(t: dict[str, Any]) -> bool:
     return bool((t.get("status") or {}).get("app")) and not t.get("parent") and t.get("state", "live") == "live"
 
 
+def terminal_cwd(t: dict[str, Any] | None) -> str | None:
+    """Live folder of a terminal: `hc get` reports current folder in `foreground.cwd`, falling back to launch `cwd`."""
+    if not t:
+        return None
+    return (t.get("foreground") or {}).get("cwd") or t.get("cwd")
+
+
 def facts(t: dict[str, Any]) -> dict[str, Any]:
     """What a task keeps from its terminal: title, space, folder, agent and conversation."""
     labels = t.get("labels") or {}
@@ -208,7 +216,7 @@ def facts(t: dict[str, Any]) -> dict[str, Any]:
     return {
         "title": labels.get("claude.title") or t.get("title") or labels.get("where") or t.get("address", ""),
         "space": labels.get("herdr.space"),
-        "folder": t.get("cwd"),
+        "folder": terminal_cwd(t),
         "agent": app,
         "conversation": conversation,
     }
@@ -260,10 +268,20 @@ def hc_read(address: str, lines: int = 90) -> str:
     return r.stdout
 
 
-def hc_send(address: str, text: str) -> None:
-    r = subprocess.run([find_hc(), "send", address, text], capture_output=True, text=True, timeout=20)
+def hc_send(address: str, text: str, *, force: bool = False) -> None:
+    """Send text to a terminal via `hc send`. Timeout >= 75s allows hc's 60s draft-wait pause."""
+    cmd = [find_hc(), "send"]
+    if force:
+        cmd.append("--force")
+    cmd += [address, text]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=75)
     if r.returncode != 0:
         raise RuntimeError((r.stderr or r.stdout).strip() or f"hc send {address} failed")
+
+
+def hc_send_blocked(address: str, text: str) -> None:
+    """Answer a non-permission question on a `blocked` terminal (`hc send` requires `--force` when blocked)."""
+    hc_send(address, text, force=True)
 
 
 # ---- tracker ---------------------------------------------------------------------------
@@ -505,7 +523,7 @@ def _active_terminals_in(
         state = st.get("state") if isinstance(st, dict) else st
         if state != "working":
             continue
-        cwd = t.get("cwd")
+        cwd = terminal_cwd(t)
         if not cwd or not os.path.isdir(cwd):
             continue
         real_cwd = os.path.realpath(cwd)
@@ -521,7 +539,7 @@ def action_unblock(
     kind: str | None = None,
     lookup: Callable[[str], dict[str, Any] | None] = hc_get,
     reader: Callable[[str, int], str] = hc_read,
-    sender: Callable[[str, str], None] = hc_send,
+    sender: Callable[[str, str], None] = hc_send_blocked,
     unblocker: Callable[[str, str, str], dict[str, Any]] = ask_neon_unblock,
 ) -> dict[str, Any]:
     """Handle a blocked agent: escalate permission/auth prompts; ask Neon on genuine questions."""
@@ -553,7 +571,7 @@ def action_unblock(
     if task and fp == task.get("neon_asked_hash"):
         return {"handled": False, "skipped": True, "why": "already asked Neon for this question"}
 
-    folder = (task or {}).get("folder") or t.get("cwd") or ""
+    folder = (task or {}).get("folder") or terminal_cwd(t) or ""
     title = (task or {}).get("title") or facts(t)["title"]
     if task:
         store.update(task["id"], neon_asked_hash=fp, note="Asking Neon to unblock…")
@@ -625,7 +643,7 @@ def _live_terminal_in(
             app, state = t.get("agent"), st
         if not app or str(app).lower() in SHELLS or state not in ("done", "idle"):
             continue
-        cwd = t.get("cwd")
+        cwd = terminal_cwd(t)
         if not cwd or not os.path.isdir(cwd):
             continue
         real_cwd = os.path.realpath(cwd)
@@ -1119,7 +1137,7 @@ def action_verify(
     """Check goal completion with an agent, verify & merge/commit after a Herdr agent finishes a turn."""
     t = lookup(terminal)
     task = store.by_terminal(terminal)
-    folder = (t or {}).get("cwd") or (task or {}).get("folder")
+    folder = terminal_cwd(t) or (task or {}).get("folder")
     ctx = repo_context(folder, managed_repo=repo)
     if not ctx:
         return {"status": "ignored", "why": "terminal is not in ~/.config/herdr-app"}
@@ -1335,6 +1353,8 @@ def wake(store: Store, task_id: str, focus: bool) -> dict[str, Any]:
     if not (resume and task["conversation"]):
         raise SystemExit("this session can't be resumed")
     args = ["do", "tab.new", "--argv", json.dumps(resume(task["conversation"])), "--focus", json.dumps(focus)]
+    if task.get("title"):
+        args += ["--name", " ".join(task["title"].split())[:48]]
     if task["space"]:
         args += ["--space", task["space"]]
     if task["folder"]:

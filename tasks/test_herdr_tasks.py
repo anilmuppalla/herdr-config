@@ -11,6 +11,7 @@ from typing import Any
 
 from herdr_git import commit_and_push_main, git, main_diff, run_tree_checks
 from herdr_tasks import (
+    RESUME,
     ActionDispatcher,
     Store,
     Tracker,
@@ -20,6 +21,7 @@ from herdr_tasks import (
     action_verify,
     board,
     command_for,
+    terminal_cwd,
 )
 from herdr_workers import _split_patch_by_file, parse_critic_reply, parse_goal_reply, parse_unblock_reply
 
@@ -453,6 +455,11 @@ class ActionsTest(unittest.TestCase):
         ]
         self.assertEqual(_live_terminal_in(self.repo, terms), "t4")
         self.assertIsNone(_live_terminal_in(self.repo, terms, ignore_terminal="t4"))
+
+    def test_hc_skill_conventions(self) -> None:
+        self.assertEqual(terminal_cwd({"cwd": "/launch", "foreground": {"cwd": "/live"}}), "/live")
+        self.assertEqual(terminal_cwd({"cwd": "/launch"}), "/launch")
+        self.assertIn("--no-daemon", RESUME["codex"]("conv-1"))
 
 
 if __name__ == "__main__":
