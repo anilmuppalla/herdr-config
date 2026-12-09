@@ -1,7 +1,10 @@
 {
   "layouts": {
     "main": {
-      "pane_gaps": "off"
+      "pane_gaps": "off",
+      "helpers": "show",
+      "space_marks": "color",
+      "sidebar_button": "rail"
     }
   },
   "zoom": 1,
