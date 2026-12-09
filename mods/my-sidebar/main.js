@@ -741,7 +741,11 @@ export default class Spaces extends View {
         .child(svg("mods/workspace-chrome/x.svg").size(13));
       // An agent on another machine (`vps/t7`) says which.
       const machine = a.address.includes("/") ? a.address.split("/")[0] : null;
-      const row = h_flex().id(`ag-${a.address}`).pl(30).pr(8).h(26).flex_none().rounded(8).gap(8).items_center().text_size(12.5)
+      // A blue dot in the left gutter while the agent needs you: blocked, or done while you weren't looking.
+      const needsYou = a.status === "blocked" || a.status === "done";
+      const mark = div().w(8).flex_none().flex().items_center().justify_center()
+        .when(needsYou, (el) => el.child(div().size(7).rounded(4).bg(t.ansi4)));
+      const row = h_flex().id(`ag-${a.address}`).pl(14).pr(8).h(26).flex_none().rounded(8).gap(8).items_center().text_size(12.5)
         .when(a.focused, (el) => el.bg(t.selected))
         .cursor_pointer().hover((s) => s.bg(t.hover))
         .on_hover((on, cx) => {
@@ -751,6 +755,7 @@ export default class Spaces extends View {
         })
         .on_click(() => run("pane.focus", { pane: a.pane }))
         .on_mouse_down("right", this.agentMenu(a))
+        .child(mark)
         .when(Boolean(pic), (el) => el.child(pic))
         .child(div().flex_1().min_w(0).truncate().text_color((a.status === "idle" || a.plain) && !a.focused ? t.muted : t.foreground).child(names.get(a.address)))
         .when(Boolean(machine), (el) => el.child(div().flex_none().text_size(10).text_color(t.dim).child(machine)))
