@@ -134,6 +134,9 @@ const agentKind = (a) => {
   return k.includes("claude") ? "claude" : k.includes("codex") ? "codex" : null;
 };
 const SORT_ICON = { priority: "clock", grouped: "layers", recent: "monitor" };
+// Activity's own sort (my-agents' menu, `activity.sort`): by status (the default), or the spaces' three.
+const ACTIVITY_ICON = { status: "circle-check", ...SORT_ICON };
+const activitySort = () => (shared("activity.sort") in ACTIVITY_ICON ? shared("activity.sort") : "status");
 const sortId = () => (shared("agents.sort") in SORT_ICON ? shared("agents.sort") : "priority");
 // A space is older when nothing in it needs a look and its agents last changed this long ago.
 const OLDER_MS = 7 * 86400000;
@@ -930,10 +933,33 @@ export default class Spaces extends View {
         .child(svg(`mods/workspace-chrome/chevron-${on ? "down" : "right"}.svg`).size(11).flex_none().text_color(t.dim)),
       ...(on ? tasks.map((x) => this.taskRow(x, t, titles, live)) : [])];
     };
-    const rows = [...shown("Needs you", g.needs, t.blocked), ...shown("Running", g.running),
-      ...folded("done", "Done today", g.done)];
+    // Status: a section each. Otherwise the open tasks are one list, as the spaces sort them:
+    // priority (needs you first), grouped under their space in the sidebar's order, or newest first.
+    const sort = activitySort();
+    const open = [...g.needs, ...g.running];
+    const newest = (a, b) => (b.updated_at ?? 0) - (a.updated_at ?? 0);
+    const urgent = (a, b) => Boolean(b.needs_you) - Boolean(a.needs_you) || newest(a, b);
+    let list;
+    if (sort === "status") list = [...shown("Needs you", g.needs, t.blocked), ...shown("Running", g.running)];
+    else if (sort === "grouped") {
+      const at = new Map(this.ordered().map((r, i) => [r.w.id, i]));
+      const names = new Map(spaces().map((w) => [w.id, w.name]));
+      const bySpace = new Map();
+      for (const x of open) {
+        const id = at.has(x.space) ? x.space : null;
+        bySpace.set(id, [...(bySpace.get(id) ?? []), x]);
+      }
+      list = [...bySpace.keys()].sort((a, b) => (at.get(a) ?? Infinity) - (at.get(b) ?? Infinity))
+        .flatMap((id) => shown(id ? names.get(id) : "Other", bySpace.get(id).sort(urgent)));
+    } else list = open.sort(sort === "recent" ? newest : urgent).map((x) => this.taskRow(x, t, titles, live));
+    const rows = [...list, ...folded("done", "Done today", g.done)];
     const bad = this.tasksError || this.health?.ok === false;
     return v_flex().flex_1().min_h(0)
+      .child(h_flex().flex_none().h(31).pl(16).pr(10).items_center().justify_between().text_size(11.5).text_color(t.dim)
+        .child("Activity")
+        .child(div().id("activity-sort").size(26).flex_none().flex().items_center().justify_center().rounded(6).hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .tooltip("Sort tasks").on_click(() => openOverlay({ mod: "my-agents", kind: "popup", width: 200, height: 172, props: { sortMenu: "activity" } }))
+          .child(svg(`mods/workspace-chrome/${ACTIVITY_ICON[sort]}.svg`).size(14))))
       .child(v_flex().id("activity-list").flex_1().min_h(0).px(8).overflow_y_scrollbar()
         .when(!rows.length && !this.tasksError, (el) => el.child(div().px(8).pt(10).text_size(12).text_color(t.dim).child("No agent tasks yet")))
         .children(rows))
