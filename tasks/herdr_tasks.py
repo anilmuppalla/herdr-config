@@ -177,7 +177,7 @@ class Store:
         return [dict(r) for r in rows]
 
     def recent(self, limit: int = 200) -> list[dict[str, Any]]:
-        rows = self.db.execute("select * from tasks order by updated_at desc limit ?", (limit,)).fetchall()
+        rows = self.db.execute("select * from tasks order by updated_at desc, rowid desc limit ?", (limit,)).fetchall()
         return [dict(r) for r in rows]
 
     def get_meta(self, key: str) -> str | None:
@@ -331,7 +331,14 @@ class Tracker:
         info = facts(t)
         task = self.store.by_terminal(t["address"])
         # A new conversation in the same terminal is a new task once the old one ended.
-        if task and task["status"] not in ACTIVE and info["conversation"] and task["conversation"] not in (None, info["conversation"]):
+        # Cursor rotates cursor.session UUIDs across turns in the same session, so update it in place.
+        if (
+            task
+            and info["agent"] != "cursor"
+            and task["status"] not in ACTIVE
+            and info["conversation"]
+            and task["conversation"] not in (None, info["conversation"])
+        ):
             task = None
         if task is None:
             # An agent that has done nothing yet (opened, no prompt) is not a task.
@@ -1336,9 +1343,15 @@ def health(store: Store) -> dict[str, Any]:
 
 def board(store: Store) -> dict[str, Any]:
     tasks = []
+    seen_terminals: set[str] = set()
     for task in store.recent():
         if task["status"] == "closed":
             continue
+        term_id = task.get("terminal")
+        if term_id:
+            if term_id in seen_terminals:
+                continue
+            seen_terminals.add(term_id)
         resume = RESUME.get(task["agent"] or "")
         tasks.append({**task, "resumable": bool(resume and task["conversation"])})
     return {"tasks": tasks, "health": health(store)}

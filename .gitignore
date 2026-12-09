@@ -3,7 +3,6 @@
 !/.gitignore
 !/README.md
 !/keys.json
-!/settings.json
 !/layouts/
 /layouts/*
 !/layouts/my-layout.json

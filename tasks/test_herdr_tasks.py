@@ -148,6 +148,29 @@ class TrackerTest(unittest.TestCase):
         self.change(term("t1", "working", session="c2", title="Second"))
         self.assertEqual(self.task("t1")["title"], "Second")
         self.assertEqual(len(self.store.recent()), 2)
+        # board() keeps only the newest row per terminal so the sidebar never shows duplicates.
+        self.assertEqual(len(board(self.store)["tasks"]), 1)
+        self.assertEqual(board(self.store)["tasks"][0]["title"], "Second")
+
+    def test_cursor_session_rotation_stays_one_task(self) -> None:
+        def cursor_term(state: str, session: str) -> dict[str, Any]:
+            return {
+                "address": "t1",
+                "state": "live",
+                "parent": None,
+                "turn": 1,
+                "status": {"app": "cursor", "state": state},
+                "status_ms": 500,
+                "cwd": "/repo",
+                "title": "Cursor",
+                "labels": {"cursor.session": session, "herdr.space": "sp1"},
+            }
+
+        self.change(cursor_term("working", "u1"))
+        self.change(cursor_term("done", "u1"))
+        self.change(cursor_term("working", "u2"))
+        self.assertEqual(len(self.store.recent()), 1)
+        self.assertEqual(self.task("t1")["conversation"], "u2")
 
     def test_snapshot_tracks_running_agents_and_closes_lost_ones(self) -> None:
         self.change(term("gone", "working"))
