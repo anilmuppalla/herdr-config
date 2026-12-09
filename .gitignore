@@ -15,6 +15,7 @@
 !/mods/claude-worktree/
 !/mods/spaces-pr/
 !/orchestrator/
+!/tasks/
 # Written by Herdr on every start, or local junk
 gpui-kit.d.ts
 jsconfig.json

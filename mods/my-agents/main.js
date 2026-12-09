@@ -2,8 +2,31 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, notify } from "herdr";
+import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, notify, exec, checking } from "herdr";
 import { agentKind, conversationId } from "./conversation.js";
+
+const CURSOR = "/Applications/Cursor.app/Contents/Resources/app/bin/cursor";
+
+function agentFolder(address) {
+  if (!address || address.includes("/")) return null;
+  const allPanes = panes();
+  const pane = allPanes.find((p) => p.terminal === address);
+  const term = terminals().find((t) => t.address === address);
+  const ag = agents().find((a) => a.address === address);
+  const parentPane = term?.parent ? allPanes.find((p) => p.terminal === term.parent) : null;
+  const space = spaces().find((s) => s.id === ag?.space || (pane && (s.tabs ?? []).some((t) => t.id === pane.tab)) || (parentPane && (s.tabs ?? []).some((t) => t.id === parentPane.tab)));
+  if (space?.machine) return null;
+  const tabs = new Set((space?.tabs ?? []).map((t) => t.id));
+  return pane?.cwd || term?.cwd || parentPane?.cwd || allPanes.find((p) => tabs.has(p.tab) && p.cwd)?.cwd || space?.folder || null;
+}
+
+function openInCursor(folder, root) {
+  if (root) {
+    exec(CURSOR, [root]).catch(() => {});
+    return;
+  }
+  exec("sh", ["-c", 'top=$(git -C "$1" rev-parse --show-toplevel 2>/dev/null); exec "$2" "${top:-$1}"', "open-cursor", folder, CURSOR]).catch(() => {});
+}
 
 // The spaces rail's tile colors (spaces-pr's MARK), so an agent's tile matches its space's.
 const MARK = { ansi6: "#22a99a", ansi3: "#e3814f", ansi4: "#5b8def", ansi5: "#8b7cf6", ansi2: "#3fae6a", ansi1: "#d9649a" };
@@ -115,9 +138,16 @@ export default class Agents extends View {
     const target = props()?.agentMenu;
     if (target) {
       this.convo = target.kind ? undefined : null;
+      this.folder = agentFolder(target.address);
+      this.root = null;
+      if (checking()) return;
       if (target.kind) cx.spawn(async (cx) => {
         this.convo = await conversationId(target);
         cx.notify();
+      });
+      if (this.folder) cx.spawn(async () => {
+        const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd: this.folder }).catch(() => null);
+        if (top?.code === 0 && top.stdout.trim()) this.root = top.stdout.trim();
       });
       return;
     }
@@ -207,7 +237,7 @@ export default class Agents extends View {
   // a: an agent or a sub-agent terminal. Sessions are looked up on this machine only.
   openAgentMenu(a) {
     const kind = a.address.includes("/") ? null : agentKind(a);
-    openOverlay({ mod: "my-agents", kind: "popup", at: "pointer", width: 280, height: 90, props: { agentMenu: { address: a.address, kind } } });
+    openOverlay({ mod: "my-agents", kind: "popup", at: "pointer", width: 280, height: 140, props: { agentMenu: { address: a.address, kind } } });
   }
 
   rightClick(a) {
@@ -221,11 +251,30 @@ export default class Agents extends View {
     const id = this.convo;
     const kind = props().agentMenu.kind;
     const note = !kind ? "Only for Claude and Codex on this machine" : id === undefined ? "Looking\u2026" : id ?? "Couldn't find it";
+    const folder = this.folder ?? agentFolder(props().agentMenu.address);
     return v_flex()
       .w_full()
       .p(5)
       .bg(t.popover)
       .text_size(12.8)
+      .when(Boolean(folder), (el) => el
+        .child(h_flex()
+          .id("open-cursor")
+          .h(31)
+          .px(8)
+          .gap(9)
+          .rounded(7)
+          .items_center()
+          .text_color(t.foreground)
+          .cursor_pointer()
+          .hover((s) => s.bg(t.hover))
+          .on_click(() => {
+            openInCursor(folder, this.root);
+            closeOverlay(props().overlay);
+          })
+          .child(svg("icons/cursor.svg").size(14).flex_none().text_color(t.muted))
+          .child(div().flex_1().child("Open in Cursor")))
+        .child(div().mx(7).my(4).h(1).bg(t.border)))
       .child(v_flex()
         .id("copy-convo")
         .px(8)

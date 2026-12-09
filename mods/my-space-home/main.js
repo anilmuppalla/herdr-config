@@ -37,13 +37,16 @@ export default class SpaceHome extends View {
     if (!space) return div().size_full().bg(t.background);
     const folder = this.folder(space);
     // A folder that's gone would fail the new tab: leave it out and Herdr picks one.
-    const open = (argv, cx) => cx.spawn(async () => {
+    const open = (agent, cx) => cx.spawn(async () => {
+      const list = agent && await knownAgents({ on: space.machine }).catch(() => null);
+      if (list) this.agents = list.filter((a) => a.installed).slice(0, 3);
+      const argv = (list?.find((a) => a.key === agent.key) ?? agent)?.run;
       const there = folder && (await exec("test", ["-d", folder], { on: space.machine }).catch(() => null))?.code === 0;
       run("tab.new", { space: space.id, ...(there ? { folder } : {}), ...(argv ? { argv } : {}) });
     });
-    const button = (id, label, pic, argv) => h_flex().id(id).h(32).px(12).gap(8).items_center().rounded(7)
+    const button = (id, label, pic, agent) => h_flex().id(id).h(32).px(12).gap(8).items_center().rounded(7)
       .border_1().border_color(t.border).bg(t.raised).text_color(t.foreground).cursor_pointer()
-      .hover((s) => s.bg(t.hover)).on_click((_e, cx) => open(argv, cx)).child(pic).child(label);
+      .hover((s) => s.bg(t.hover)).on_click((_e, cx) => open(agent, cx)).child(pic).child(label);
     const icon = (p) => p.icon ? (p.tint ? svg(p.icon).size(14).text_color(t.muted) : image(p.icon).size(14)) : div();
     return v_flex().size_full().bg(t.background).items_center().justify_center().gap(14).text_size(13).p(20)
       .child(h_flex().gap(6).items_center().text_color(t.dim)
@@ -53,6 +56,6 @@ export default class SpaceHome extends View {
       .when(Boolean(folder), (el) => el.child(div().max_w_full().truncate().text_color(t.muted).child(folder)))
       .child(h_flex().gap(8).flex_wrap().justify_center()
         .child(button("home-terminal", "New terminal", svg("mods/workspace-chrome/terminal.svg").size(14).text_color(t.muted), null))
-        .children(this.agents.map((a) => button(`home-${a.key}`, a.name, icon(a), a.run))));
+        .children(this.agents.map((a) => button(`home-${a.key}`, a.name, icon(a), a))));
   }
 }

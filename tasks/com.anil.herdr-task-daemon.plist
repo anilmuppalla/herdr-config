@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.anil.herdr-task-daemon</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/anil/.config/herdr-app/tasks/herdr-task</string>
+    <string>daemon</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>/Users/anil</string>
+    <key>PATH</key>
+    <string>/Users/anil/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>StandardOutPath</key>
+  <string>/Users/anil/Library/Logs/herdr-task-daemon.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/anil/Library/Logs/herdr-task-daemon.log</string>
+</dict>
+</plist>

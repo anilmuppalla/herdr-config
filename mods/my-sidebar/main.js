@@ -4,8 +4,8 @@
 // name, the repo its first terminal is in now, only where unusual: branch, ahead/behind.
 // Click to switch, right-click for its menu, drag to reorder. The sort (my-agents' menu,
 // `agents.sort`) orders the spaces: as arranged, most urgent agent first, or last updated.
-// Activity: the task daemon's tasks (`rex-task board-data`) by what they need from Anil.
-// Spaces and git come from spaces-pr, agent rows from my-agents, tasks from my-tasks.
+// Activity: agent sessions as tasks (`tasks/herdr-task board-data`), by what they need from Anil.
+// Spaces and git come from spaces-pr, agent rows from my-agents.
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
@@ -146,8 +146,7 @@ function agentIcon(p, size, color) {
 }
 
 const TASKS_MS = 5000;
-const STAGE = { todo: "brief", working: "work", blocked: "work", sleeping: "asleep", verifying: "review", done: "done" };
-const WAKEABLE = ["working", "blocked", "sleeping", "verifying", "ready"];
+const STAGE = { working: "work", blocked: "work", done: "done" };
 
 export default class Spaces extends View {
   init(_props, cx) {
@@ -180,15 +179,15 @@ export default class Spaces extends View {
     this.mode = localStorage.getItem("mode") === "activity" ? "activity" : "spaces";
     this.showOlder = false;
     this.foldedAgents = new Set(); // agents whose sub-agents are folded away
-    this.hovered = null; // the agent row under the pointer: it shows the pin button
+    this.hovered = null; // the agent row under the pointer: it shows the pin and end buttons
     this.tasks = [];
     this.health = null;
     this.tasksError = null;
-    this.open = new Set(); // Activity sections opened: "queued", "done"
+    this.open = new Set(); // Activity sections opened: "done"
     this.waking = new Set();
     this.tasksShown = "";
     if (checking()) return;
-    this.rexTask = `${home()}/.config/rex/bin/rex-task`;
+    this.herdrTask = `${home()}/.config/herdr-app/tasks/herdr-task`;
     this.refreshTasks(cx);
     cx.timer.every(TASKS_MS, (cx) => { if (window()?.visible !== false) this.refreshTasks(cx); });
     this.refreshMachines(cx);
@@ -633,11 +632,19 @@ export default class Spaces extends View {
     return div().size(7).mx(3).flex_none().rounded(4).bg(status === "done" ? (t.done ?? t.dim) : t.dim + "00");
   }
 
+  // An agent row's icon: it hops while the agent works (a spinner if it has no icon).
+  agentPic(t, program, size, status) {
+    const pic = agentIcon(program, size, t.foreground);
+    if (status !== "working") return pic;
+    if (!pic) return this.status(t, status);
+    return div().relative().flex_none().loop("top", { from: 1, to: -2, period: 520 }).child(pic);
+  }
+
   agentMenu(a) {
     return (_e, cx) => {
       cx.stop_propagation();
       const kind = a.address.includes("/") ? null : agentKind(a);
-      openOverlay({ mod: "my-agents", kind: "popup", at: "pointer", width: 280, height: 90, props: { agentMenu: { address: a.address, kind } } });
+      openOverlay({ mod: "my-agents", kind: "popup", at: "pointer", width: 280, height: 140, props: { agentMenu: { address: a.address, kind } } });
     };
   }
 
@@ -645,7 +652,7 @@ export default class Spaces extends View {
   agentRows(space, t) {
     const { listed, trees, names, bySpace, shown } = this.ag;
     return (bySpace.get(space) ?? []).flatMap((a) => {
-      const pic = agentIcon(a.program, 14, t.foreground);
+      const pic = this.agentPic(t, a.program, 14, a.status);
       const kids = trees.get(a.address);
       const open = !this.foldedAgents.has(a.address);
       const toggle = (_e, cx) => {
@@ -671,6 +678,17 @@ export default class Spaces extends View {
           cx.notify();
         })
         .child(svg(`mods/workspace-chrome/${a.pinned ? "pin-off" : "pin"}.svg`).size(13));
+      // Ends the session: its terminal and the sub-agents it started; Herdr closes the pane.
+      const kill = div().id(`kill-${a.address}`).flex_none().p(2).rounded(4).text_color(t.dim).cursor_pointer()
+        .hover((s) => s.bg(t.hover).text_color(t.blocked))
+        .tooltip("End this session")
+        .on_click((_e, cx) => {
+          cx.stop_propagation();
+          run("terminal.kill", { terminal: a.address });
+          this.hovered = null;
+          cx.notify();
+        })
+        .child(svg("mods/workspace-chrome/x.svg").size(13));
       // An agent on another machine (`vps/t7`) says which.
       const machine = a.address.includes("/") ? a.address.split("/")[0] : null;
       const row = h_flex().id(`ag-${a.address}`).pl(30).pr(8).h(26).flex_none().rounded(8).gap(8).items_center().text_size(12.5)
@@ -687,13 +705,14 @@ export default class Spaces extends View {
         .child(div().flex_1().min_w(0).truncate().text_color((a.status === "idle" || a.plain) && !a.focused ? t.muted : t.foreground).child(names.get(a.address)))
         .when(Boolean(machine), (el) => el.child(div().flex_none().text_size(10).text_color(t.dim).child(machine)))
         .when(kids.length > 0, (el) => el.child(fold))
-        .when(this.hovered === a.address, (el) => el.child(pin))
+        .when(this.hovered === a.address, (el) => el.child(pin).child(kill))
         .when(this.hovered !== a.address && Boolean(a.pinned), (el) => el.child(svg("mods/workspace-chrome/pin.svg").size(11).flex_none().text_color(t.dim)))
         .when(this.hovered !== a.address && Boolean(a.since), (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(age(a.since))))
-        .child(this.status(t, a.status));
+        .when(a.status === "blocked", (el) => el.child(this.status(t, a.status)));
       const subs = (open ? kids : []).map((s) => {
         const k = s.t;
-        const kpic = agentIcon(k.program, 13, t.foreground);
+        const kstatus = kidStatus(k, listed);
+        const kpic = this.agentPic(t, k.program, 13, kstatus);
         return h_flex().id(`sub-${k.address}`).pl(50).pr(8).h(24).flex_none().rounded(8).items_center().text_size(12)
           .when(k.address === shown, (el) => el.bg(t.raised))
           .hover((el) => el.bg(t.hover))
@@ -704,14 +723,10 @@ export default class Spaces extends View {
             .when(l === "└" || l === "├", (el) => el.border_b(1.5).rounded_bl(6))))
           .when(Boolean(kpic), (el) => el.child(div().mr(8).child(kpic)))
           .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(k.name || k.template || k.program?.name || k.address))
-          .child(this.status(t, kidStatus(k, listed), true));
+          .when(kstatus === "blocked", (el) => el.child(this.status(t, kstatus, true)));
       });
       return [row, ...subs];
     });
-  }
-
-  rexTaskArgs(...args) {
-    return ["REX_TASK_BACKEND=hc", this.rexTask, ...args];
   }
 
   refreshTasks(cx) {
@@ -719,8 +734,8 @@ export default class Spaces extends View {
     this.loadingTasks = true;
     cx.spawn(async (cx) => {
       try {
-        const r = await exec("/usr/bin/env", this.rexTaskArgs("board-data"), { timeout: 20000 });
-        if (r.code !== 0) throw new Error(r.stderr.trim() || `rex-task exited ${r.code}`);
+        const r = await exec(this.herdrTask, ["board-data"], { timeout: 20000 });
+        if (r.code !== 0) throw new Error(r.stderr.trim() || `herdr-task exited ${r.code}`);
         const data = JSON.parse(r.stdout);
         this.tasks = data.tasks ?? [];
         this.health = data.health ?? null;
@@ -736,19 +751,18 @@ export default class Spaces extends View {
     });
   }
 
-  // Go to the task's terminal. One without a live terminal is woken, except a queued task:
-  // the daemon starts those once their dependencies and file locks clear.
+  // Go to the task's terminal, or reopen its conversation in a new tab once the terminal is gone.
   openTask(task, cx) {
-    if (task.block_id && terminals().some((x) => x.address === task.block_id && x.state === "live")) {
-      run("pane.focus", { terminal: task.block_id });
+    if (task.terminal && terminals().some((x) => x.address === task.terminal && x.state === "live")) {
+      run("pane.focus", { terminal: task.terminal });
       return;
     }
-    if (!WAKEABLE.includes(task.status) || this.waking.has(task.id)) return;
+    if (!task.resumable || this.waking.has(task.id)) return;
     this.waking.add(task.id);
     cx.spawn(async (cx) => {
       try {
-        const r = await exec("/usr/bin/env", this.rexTaskArgs("wake", task.id, "--focus"), { timeout: 60000 });
-        if (r.code !== 0) throw new Error(r.stderr.trim() || `rex-task exited ${r.code}`);
+        const r = await exec(this.herdrTask, ["wake", task.id, "--focus"], { timeout: 60000 });
+        if (r.code !== 0) throw new Error(r.stderr.trim() || `herdr-task exited ${r.code}`);
       } catch (e) {
         notify({ title: "Could not wake task", body: String(e?.message ?? e), level: "error" });
       } finally {
@@ -765,8 +779,7 @@ export default class Spaces extends View {
     const rest = this.tasks.filter((x) => !x.needs_you);
     return {
       needs: this.tasks.filter((x) => x.needs_you).sort(newest),
-      running: rest.filter((x) => ["working", "verifying", "sleeping"].includes(x.status)).sort(newest),
-      queued: rest.filter((x) => x.status === "todo").sort(newest),
+      running: rest.filter((x) => x.status === "working").sort(newest),
       done: rest.filter((x) => x.status === "done" && (x.done_at ?? 0) >= today.getTime()).sort(newest),
     };
   }
@@ -774,16 +787,15 @@ export default class Spaces extends View {
   daemonText() {
     if (this.tasksError) return `Could not read tasks: ${this.tasksError}`;
     if (!this.health) return "Loading";
-    return this.health.ok ? "Daemon ok" : this.health.summary;
+    return this.health.summary;
   }
 
   // Two lines: the title and its age, then what it needs or is doing and its stage.
   taskRow(task, t, titles, live) {
-    const opens = live.has(task.block_id) || WAKEABLE.includes(task.status);
+    const opens = live.has(task.terminal) || task.resumable;
     const color = task.needs_you ? t.blocked : task.status === "done" ? t.done
-      : task.status === "working" || task.status === "verifying" ? t.working : t.idle;
-    const doing = task.needs_you || (task.status === "sleeping" ? "Asleep; click to wake"
-      : (task.status === "working" && titles.get(task.block_id)) || task.note || task.agent || "");
+      : task.status === "working" ? t.working : t.idle;
+    const doing = task.needs_you || (task.status === "working" && titles.get(task.terminal)) || task.note || task.agent || "";
     const when = task.status === "done" ? task.done_at : task.updated_at;
     return v_flex().id(`task-${task.id}`).flex_none().gap(2).px(8).py(6).rounded(8)
       .when(opens, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.openTask(task, cx)))
@@ -803,7 +815,7 @@ export default class Spaces extends View {
     const head = (label, n, color) => h_flex().flex_none().px(8).pt(10).pb(2).gap(6).items_center().text_size(11).font_medium()
       .child(div().text_color(color ?? t.dim).child(label)).child(div().text_color(t.dim).child(String(n)));
     const shown = (label, tasks, color) => (tasks.length ? [head(label, tasks.length, color), ...tasks.map((x) => this.taskRow(x, t, titles, live))] : []);
-    // Queued and Done today: a count, opened by a click.
+    // Done today: a count, opened by a click.
     const folded = (key, label, tasks) => {
       if (!tasks.length) return [];
       const on = this.open.has(key);
@@ -815,7 +827,7 @@ export default class Spaces extends View {
       ...(on ? tasks.map((x) => this.taskRow(x, t, titles, live)) : [])];
     };
     const rows = [...shown("Needs you", g.needs, t.blocked), ...shown("Running", g.running),
-      ...folded("queued", "Queued", g.queued), ...folded("done", "Done today", g.done)];
+      ...folded("done", "Done today", g.done)];
     const bad = this.tasksError || this.health?.ok === false;
     return v_flex().flex_1().min_h(0)
       .child(v_flex().id("activity-list").flex_1().min_h(0).px(8).overflow_y_scrollbar()

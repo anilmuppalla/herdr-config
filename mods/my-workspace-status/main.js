@@ -1,6 +1,8 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { spaces, agents, panes, focused, theme, run, window, keys } from "herdr";
+import { spaces, agents, panes, focused, theme, run, window, keys, exec, nextCommand, notify, checking } from "herdr";
+
+const CURSOR = "/Applications/Cursor.app/Contents/Resources/app/bin/cursor";
 
 function formatShortcut(keys, mac) {
   const labels = mac
@@ -50,6 +52,48 @@ function formatShortcut(keys, mac) {
 }
 
 export default class WorkspaceStatus extends View {
+  init(_props, cx) {
+    if (checking()) return;
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const c = await nextCommand();
+        cx.notify(); // ends this loop if a newer build replaced this copy
+        if (c === "open-in-cursor") this.openInCursor(cx);
+      }
+    });
+  }
+
+  openInCursor(cx) {
+    const space = spaces().find(s => s.active);
+    const f = focused();
+    const machine = f?.pane === null && f?.terminal?.includes("/")
+      ? f.terminal.split("/")[0]
+      : (space?.machine ?? null);
+    if (machine) {
+      notify({ title: "Open in Cursor", body: `Space is on ${machine}, not this computer`, level: "info", timeout: 2500 });
+      return;
+    }
+    const here = Boolean(f && space && f.space === space.id);
+    const tabs = new Set((space?.tabs ?? []).map(t => t.id));
+    const focusedPaneCwd = here && f.pane ? panes().find(p => p.pane === f.pane)?.cwd : null;
+    const spacePaneCwd = panes().find(p => tabs.has(p.tab) && p.cwd)?.cwd;
+    const dir = focusedPaneCwd || (here ? f.cwd : null) || spacePaneCwd || space?.folder;
+    if (!dir) {
+      notify({ title: "Open in Cursor", body: "No folder for this space", level: "info", timeout: 2500 });
+      return;
+    }
+    cx.spawn(async () => {
+      try {
+        const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd: dir }).catch(() => null);
+        const target = top?.code === 0 && top.stdout.trim() ? top.stdout.trim() : dir;
+        const r = await exec(CURSOR, [target]);
+        if (r.code !== 0) notify({ title: "Could not open Cursor", body: (r.stderr || r.stdout || `exit ${r.code}`).trim(), level: "error" });
+      } catch (e) {
+        notify({ title: "Could not open Cursor", body: String(e), level: "error" });
+      }
+    });
+  }
+
   // The palette key as actually bound, not a hardcoded one; without a
   // binding the hint stays useful ("commands") instead of lying.
   hint(t) {

@@ -1,0 +1,11 @@
+#!/opt/homebrew/bin/python3
+"""Herdr's task daemon & reconciler: `herdr-task daemon | board-data | status | wake | unblock | verify | reconcile`."""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from herdr_tasks import main  # noqa: E402
+
+main()

@@ -5,7 +5,10 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { run, props, closeOverlay, openOverlay, theme, keys, window, terminals, spaces, panes, exec, shared, setShared } from "herdr";
+import { run, props, closeOverlay, openOverlay, theme, keys, window, terminals, spaces, panes, exec, shared, setShared, checking } from "herdr";
+
+const CURSOR = "/Applications/Cursor.app/Contents/Resources/app/bin/cursor";
+const OPEN_CURSOR = "my-workspace-status.open-in-cursor";
 
 // Where a space is now: its first terminal's live folder, else where it was made.
 function place(s) {
@@ -13,12 +16,43 @@ function place(s) {
   return panes().find((p) => tabs.has(p.tab) && p.cwd)?.cwd || s.folder;
 }
 
-// A space's checkout: "main" (a repo's own), "linked" (a worktree), or null.
+// A space's checkout: { kind: "main" | "linked", top } or null.
 async function checkout(folder, on) {
   const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd: folder, on });
   const common = await exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd: folder, on });
   if (top.code !== 0 || common.code !== 0) return null;
-  return common.stdout.trim() === `${top.stdout.trim()}/.git` ? "main" : "linked";
+  const root = top.stdout.trim();
+  return { kind: common.stdout.trim() === `${root}/.git` ? "main" : "linked", top: root };
+}
+
+function paneTarget(tg) {
+  const all = terminals();
+  const term = all.find((t) => t.address === tg.terminal);
+  const pane = panes().find((p) => p.pane === tg.pane);
+  const space = pane && spaces().find((s) => (s.tabs ?? []).some((t) => t.id === pane.tab));
+  const local = term ? !term.address.includes("/") : !space?.machine;
+  const folder = pane?.cwd || term?.cwd || (space ? place(space) : null);
+  return { all, term, pane, local, folder };
+}
+
+function tabTarget(tg) {
+  const space = spaces().find((s) => s.id === tg.space);
+  const pane = panes().find((p) => p.tab === tg.id && p.cwd);
+  const local = !space?.machine;
+  const folder = pane?.cwd || (space ? place(space) : null);
+  return { space, local, folder };
+}
+
+function openInCursor({ folder, file, exact }, root) {
+  if (file) {
+    exec(CURSOR, folder ? [folder, file] : [file]).catch(() => {});
+    return;
+  }
+  if (exact || root) {
+    exec(CURSOR, [exact ? folder : root]).catch(() => {});
+    return;
+  }
+  exec("sh", ["-c", 'top=$(git -C "$1" rev-parse --show-toplevel 2>/dev/null); exec "$2" "${top:-$1}"', "open-cursor", folder, CURSOR]).catch(() => {});
 }
 
 function items(p, git) {
@@ -27,14 +61,13 @@ function items(p, git) {
   switch (p.tab) {
     case "pane": {
       // A kept sub-agent can go back under its parent, still running.
-      const all = terminals();
-      const term = all.find((t) => t.address === tg.terminal);
+      const { all, term, pane, local, folder } = paneTarget(tg);
       const parent = term?.parent && all.find((t) => t.address === term.parent);
       // Once they go to the program, Shift+right-click still opens this menu.
       const toProgram = term?.labels?.["herdr.right-click"] === "program";
       // A terminal shown outside a tab (a layout terminal block, a window) has
       // no pane to split, zoom or close: its pane is the block's id.
-      const inTab = panes().some((pane) => pane.pane === tg.pane);
+      const inTab = Boolean(pane);
       return [
         ...(inTab
           ? [
@@ -44,6 +77,7 @@ function items(p, git) {
               ["Zoom", "pane.zoom", { pane: tg.pane }],
             ]
           : []),
+        ...(local && folder ? [["Open in Cursor", OPEN_CURSOR, { folder }]] : []),
         ...(term
           ? [
               toProgram
@@ -55,17 +89,35 @@ function items(p, git) {
         ...(inTab ? [["Close pane", "pane.close", { pane: tg.pane }]] : []),
       ];
     }
-    case "tab":
+    case "tab": {
+      const { local, folder } = tabTarget(tg);
       return [
         ["Rename", "tab.rename", { id: tg.id }],
         ["New tab", "tab.new", { space: tg.space }],
+        ...(local && folder ? [["Open in Cursor", OPEN_CURSOR, { folder }]] : []),
         ["Close", "tab.close", { id: tg.id }],
       ];
+    }
+    case "file": {
+      const list = [];
+      if (tg.dir && tg.path && tg.path !== tg.root) {
+        list.push(["Open folder in Cursor", OPEN_CURSOR, { folder: tg.path, exact: true, subfolder: true }]);
+      } else if (!tg.dir && tg.path) {
+        list.push(["Open file in Cursor", OPEN_CURSOR, { folder: tg.root, file: tg.path, exact: true }]);
+      }
+      if (tg.root) {
+        list.push(["Open worktree in Cursor", OPEN_CURSOR, { folder: tg.root, exact: true }]);
+      }
+      return list;
+    }
     case "space": {
+      const space = spaces().find((s) => s.id === tg.id);
+      const folder = space && place(space);
       const pinned = (shared("space.pinned") ?? []).includes(tg.id);
       return [
         ["Rename", "space.rename", { id: tg.id }],
         [pinned ? "Unpin" : "Pin", "space.pin", { id: tg.id }],
+        ...(folder && !space.machine ? [["Open in Cursor", OPEN_CURSOR, { folder }]] : []),
         ...(git === "linked" ? [["Remove worktree", "worktree", { space: tg.id, action: "remove" }]] : []),
         // Pinned or not; Herdr asks first, and spaces-pr drops the pin once it's gone.
         ["Delete space", "space.close", { id: tg.id }],
@@ -84,6 +136,7 @@ function items(p, git) {
 }
 
 function menuIcon(command, args) {
+  if (command === OPEN_CURSOR) return "icons/cursor.svg";
   const name = command.endsWith(".close") ? "x" : command.endsWith(".rename") ? "square-pen" : command.endsWith(".new") ? "plus" : command === "worktree" ? "git-branch" : command === "space.pin" ? "pin" : command === "app.help" ? "terminal" : command === "app.theme" ? "settings" : command === "pane.split" ? (args?.direction === "down" ? "panel-bottom" : "panel-right") : command === "pane.zoom" ? "square" : "terminal";
   return `mods/workspace-chrome/${name}.svg`;
 }
@@ -139,6 +192,7 @@ function formatShortcut(keys, mac) {
 
 // The key bound to a command, for the hint on the right.
 function shortcut(name, args) {
+  if (name === OPEN_CURSOR && (args?.file || args?.subfolder)) return "";
   // `pane.split:right` binds pane.split with { direction: "right" }.
   const value = args && Object.values(args)[0];
   const k = keys().find((b) => b.section === "global" && (b.action === name || b.action === `${name}:${value}`));
@@ -149,21 +203,46 @@ export default class Menu extends View {
   init(_props, cx) {
     this.at = 0;
     this.git = null;
+    this.root = null;
     this.handle = cx.focus_handle();
     this.handle.focus();
+    if (checking()) return;
     const p = props();
-    const space = p?.tab === "space" && spaces().find((s) => s.id === p.target?.id);
-    const folder = space && place(space);
-    if (folder)
-      cx.spawn(async (cx) => {
-        this.git = await checkout(folder, space.machine).catch(() => null);
-        cx.notify();
-      });
+    if (p?.tab === "space") {
+      const space = spaces().find((s) => s.id === p.target?.id);
+      const folder = space && place(space);
+      if (folder)
+        cx.spawn(async (cx) => {
+          const info = await checkout(folder, space.machine).catch(() => null);
+          this.git = info?.kind ?? null;
+          this.root = info?.top ?? null;
+          cx.notify();
+        });
+    } else if (p?.tab === "pane") {
+      const { local, folder } = paneTarget(p.target ?? {});
+      if (local && folder)
+        cx.spawn(async () => {
+          const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd: folder }).catch(() => null);
+          if (top?.code === 0 && top.stdout.trim()) this.root = top.stdout.trim();
+        });
+    } else if (p?.tab === "tab") {
+      const { local, folder } = tabTarget(p.target ?? {});
+      if (local && folder)
+        cx.spawn(async () => {
+          const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd: folder }).catch(() => null);
+          if (top?.code === 0 && top.stdout.trim()) this.root = top.stdout.trim();
+        });
+    }
   }
 
   choose(i, cx) {
     const it = items(props(), this.git)[i];
     if (!it) return;
+    if (it[1] === OPEN_CURSOR) {
+      openInCursor(it[2], this.root);
+      closeOverlay(props()?.overlay);
+      return;
+    }
     closeOverlay(props()?.overlay);
     const pinned = shared("space.pinned") ?? [];
     if (it[1] === "space.pin") {

@@ -5,7 +5,6 @@
     "version": "0.1.15"
   },
   "type": "row",
-  "terminal_menu": "my-menu",
   "children": [
     {
       "id": "sidebar",
@@ -30,21 +29,7 @@
               "id": "spaces",
               "type": "block",
               "content": {
-                "mod": "spaces-pr"
-              },
-              "size": {
-                "weight": 1.1437673568725586
-              },
-              "min": 90
-            },
-            {
-              "id": "agents",
-              "type": "block",
-              "content": {
-                "mod": "my-agents"
-              },
-              "size": {
-                "weight": 0.8562326431274414
+                "mod": "my-sidebar"
               },
               "min": 90
             }
@@ -65,7 +50,7 @@
         }
       ],
       "size": {
-        "px": 399
+        "px": 480
       },
       "min": 44,
       "max": 480,
@@ -192,33 +177,13 @@
               "content": {
                 "mod": "my-schedules"
               }
-            },
-            {
-              "id": "board",
-              "type": "block",
-              "content": {
-                "mod": "my-board"
-              }
-            },
-            {
-              "id": "global",
-              "type": "block",
-              "content": {
-                "terminal": "t19s"
-              },
-              "background": "background",
-              "border": {
-                "width": 1,
-                "color": "border"
-              },
-              "radius": 10
             }
           ],
-          "active": "board"
+          "active": "files"
         }
       ],
       "size": {
-        "px": 848
+        "px": 669
       },
       "min": 44,
       "max": 900,
@@ -264,22 +229,15 @@
       },
       "edge": "right",
       "align": "center"
-    },
-    {
-      "id": "board-watch",
-      "content": {
-        "mod": "my-board",
-        "props": {
-          "part": "watch"
-        }
-      },
-      "edge": "right",
-      "align": "center"
     }
   ],
   "titlebar": "none",
   "traffic_lights": [
     12,
     16
+  ],
+  "terminal_menu": "my-menu",
+  "link_handlers": [
+    "my-link-open"
   ]
 }

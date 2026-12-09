@@ -3,5 +3,12 @@
   "cloned_from": {
     "name": "workspace-status",
     "version": "0.1.19"
-  }
+  },
+  "palette": [
+    {
+      "title": "Open in Cursor",
+      "command": "my-workspace-status.open-in-cursor",
+      "words": "editor worktree code folder"
+    }
+  ]
 }
