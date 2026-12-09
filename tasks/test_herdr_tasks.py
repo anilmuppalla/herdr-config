@@ -14,13 +14,14 @@ from herdr_tasks import (
     ActionDispatcher,
     Store,
     Tracker,
+    _live_terminal_in,
     action_reconcile,
     action_unblock,
     action_verify,
     board,
     command_for,
 )
-from herdr_workers import _split_patch_by_file, parse_critic_reply, parse_unblock_reply
+from herdr_workers import _split_patch_by_file, parse_critic_reply, parse_goal_reply, parse_unblock_reply
 
 
 def term(
@@ -230,6 +231,9 @@ class DispatcherAndParsersTest(unittest.TestCase):
         chunks = _split_patch_by_file(patch, max_chars=35)
         self.assertEqual(len(chunks), 2)
         self.assertEqual("".join(chunks), patch)
+        self.assertEqual(parse_goal_reply("READY\nAll done")["verdict"], "READY")
+        self.assertEqual(parse_goal_reply("ASK_AGENT\nPlease confirm tests ran")["verdict"], "ASK_AGENT")
+        self.assertEqual(parse_goal_reply("OBSOLETE\nSuperseded by main")["verdict"], "OBSOLETE")
 
 
 class ActionsTest(unittest.TestCase):
@@ -301,12 +305,74 @@ class ActionsTest(unittest.TestCase):
             repo=self.repo,
             lookup=lambda _: term("t1", "done", cwd=str(self.repo)),
             list_terminals=lambda: [],
+            reader=lambda *_: "Done editing broken.json",
             sender=lambda addr, msg: sent.append((addr, msg)),
+            goal_check_fn=lambda **_: {"verdict": "READY", "message": "Goal done", "reviewer": "test"},
             push=False,
         )
         self.assertEqual(res["status"], "fix_sent")
         self.assertEqual(len(sent), 1)
         self.assertIn("broken.json", sent[0][1])
+
+    def test_verify_checks_with_agent_before_merging_branch(self) -> None:
+        wt_dir = self.repo / ".claude" / "worktrees" / "feat-check"
+        wt_dir.parent.mkdir(parents=True)
+        git(self.repo, "worktree", "add", "-b", "feat-check", str(wt_dir), "main")
+        (wt_dir / "note.json").write_text('{"ok": true}\n', encoding="utf-8")
+        git(wt_dir, "add", "-A")
+        git(wt_dir, "commit", "-m", "WIP note.json")
+
+        self.store.create(terminal="t8", status="done", title="Finish note feature", folder=str(wt_dir), agent="cursor")
+        sent: list[tuple[str, str]] = []
+        res = action_verify(
+            self.store,
+            "t8",
+            repo=self.repo,
+            lookup=lambda _: term("t8", "done", cwd=str(wt_dir)),
+            list_terminals=lambda: [],
+            reader=lambda *_: "Step 1 done, stopping here for now.",
+            sender=lambda addr, msg: sent.append((addr, msg)),
+            goal_check_fn=lambda **_: {"verdict": "ASK_AGENT", "message": "Step 2 still pending — confirm if done.", "reviewer": "claude"},
+            push=False,
+        )
+        self.assertEqual(res["status"], "checking_with_agent")
+        self.assertEqual(len(sent), 1)
+        self.assertIn("feat-check", sent[0][1])
+        # Branch must NOT have been merged while awaiting confirmation from the agent.
+        self.assertFalse((self.repo / "note.json").exists())
+        self.assertTrue(wt_dir.exists())
+        # Same fingerprint + same terminal output hits cache instead of nagging again.
+        res_cached = action_verify(
+            self.store,
+            "t8",
+            repo=self.repo,
+            lookup=lambda _: term("t8", "done", cwd=str(wt_dir)),
+            list_terminals=lambda: [],
+            reader=lambda *_: "Step 1 done, stopping here for now.",
+            sender=lambda addr, msg: sent.append((addr, msg)),
+            goal_check_fn=lambda **_: self.fail("should hit cache when screen and git are unchanged"),
+            push=False,
+        )
+        self.assertTrue(res_cached.get("cached"))
+        self.assertEqual(len(sent), 1)
+        # New commit resets rounds so the agent can be checked again on fresh work.
+        (wt_dir / "note.json").write_text('{"ok": true, "v": 2}\n', encoding="utf-8")
+        git(wt_dir, "add", "-A")
+        git(wt_dir, "commit", "-m", "Step 2 note.json")
+        res_new = action_verify(
+            self.store,
+            "t8",
+            repo=self.repo,
+            lookup=lambda _: term("t8", "done", cwd=str(wt_dir)),
+            list_terminals=lambda: [],
+            reader=lambda *_: "Step 2 done, need anything else?",
+            sender=lambda addr, msg: sent.append((addr, msg)),
+            goal_check_fn=lambda **_: {"verdict": "ASK_AGENT", "message": "Confirm tests ran.", "reviewer": "claude"},
+            push=False,
+        )
+        self.assertEqual(res_new["status"], "checking_with_agent")
+        self.assertEqual(res_new["ask_rounds"], 1)
+        self.assertEqual(len(sent), 2)
 
     def test_verify_squash_merges_worktree_branch_and_cleans_up(self) -> None:
         wt_dir = self.repo / ".claude" / "worktrees" / "feat-test"
@@ -323,6 +389,8 @@ class ActionsTest(unittest.TestCase):
             repo=self.repo,
             lookup=lambda _: term("t9", "done", cwd=str(wt_dir)),
             list_terminals=lambda: [],
+            reader=lambda *_: "Finished Add note, all checks pass, ready to merge.",
+            goal_check_fn=lambda **_: {"verdict": "READY", "message": "Confirmed complete.", "reviewer": "claude"},
             critic_fn=lambda **_: {"verdict": "PASS", "commit_title": "Add note.json", "summary": "Clean.", "reviewer": "claude"},
             push=False,
         )
@@ -330,12 +398,61 @@ class ActionsTest(unittest.TestCase):
         self.assertTrue((self.repo / "note.json").is_file())
         self.assertFalse(wt_dir.exists())
 
+    def test_reconcile_assesses_and_caches_obsolete_worktree_branch(self) -> None:
+        wt_dir = self.root / "legacy-wt"
+        git(self.repo, "worktree", "add", "-b", "board/old-task", str(wt_dir), "main")
+        (wt_dir / "old.txt").write_text("legacy\n", encoding="utf-8")
+        git(wt_dir, "add", "-A")
+        git(wt_dir, "commit", "-m", "Old board change")
+
+        calls = [0]
+
+        def fake_goal(**_: Any) -> dict[str, Any]:
+            calls[0] += 1
+            return {"verdict": "OBSOLETE", "message": "Retired board feature.", "reviewer": "claude"}
+
+        r1 = action_reconcile(self.store, repo=self.repo, push=False, list_terminals=lambda: [], goal_check_fn=fake_goal)
+        self.assertEqual(r1["worktrees"][0]["status"], "obsolete")
+        self.assertEqual(calls[0], 1)
+        # Second reconcile uses cached assessment without calling LLM again.
+        r2 = action_reconcile(self.store, repo=self.repo, push=False, list_terminals=lambda: [], goal_check_fn=fake_goal)
+        self.assertEqual(r2["worktrees"][0]["status"], "obsolete")
+        self.assertTrue(r2["worktrees"][0].get("cached"))
+        self.assertEqual(calls[0], 1)
+
+    def test_reconcile_handles_unrelated_history_branch_with_agent(self) -> None:
+        wt_dir = self.root / "orphan-wt"
+        git(self.repo, "worktree", "add", "--orphan", "-b", "teamwork/orphan", str(wt_dir))
+        (wt_dir / "x.txt").write_text("orphan\n", encoding="utf-8")
+        git(wt_dir, "add", "-A")
+        git(wt_dir, "commit", "-m", "Orphan snapshot")
+
+        r = action_reconcile(
+            self.store,
+            repo=self.repo,
+            push=False,
+            list_terminals=lambda: [],
+            goal_check_fn=lambda **_: {"verdict": "NEEDS_USER", "message": "Orphan branch; decide to port or drop.", "reviewer": "claude"},
+        )
+        self.assertEqual(r["worktrees"][0]["status"], "needs_user")
+        self.assertIn("no merge base", r["worktrees"][0]["why"])
+
     def test_run_tree_checks_refuses_symlinks(self) -> None:
         link = self.repo / "bad-link"
         os.symlink("/etc/hosts", link)
         _, failures = run_tree_checks(self.repo, ["bad-link"])
         self.assertEqual(len(failures), 1)
         self.assertIn("symlink", failures[0]["output"])
+
+    def test_live_terminal_in_skips_shells_and_blocked_agents(self) -> None:
+        terms = [
+            {"address": "t1", "state": "live", "agent": "zsh", "status": None, "cwd": str(self.repo)},
+            {"address": "t2", "state": "live", "agent": "claude-code", "status": "blocked", "cwd": str(self.repo)},
+            {"address": "t3", "state": "live", "agent": "claude-code", "status": "working", "cwd": str(self.repo)},
+            {"address": "t4", "state": "live", "agent": "claude-code", "status": "done", "cwd": str(self.repo)},
+        ]
+        self.assertEqual(_live_terminal_in(self.repo, terms), "t4")
+        self.assertIsNone(_live_terminal_in(self.repo, terms, ignore_terminal="t4"))
 
 
 if __name__ == "__main__":

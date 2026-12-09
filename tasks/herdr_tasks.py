@@ -45,6 +45,7 @@ from herdr_git import (
 )
 from herdr_workers import (
     ask_neon_unblock,
+    check_branch_goal,
     looks_like_permission_prompt,
     question_fingerprint,
     run_critic,
@@ -59,6 +60,7 @@ DEBOUNCE_SEC = 15
 RECONCILE_SEC = 60
 RECONNECT_SEC = 5
 MAX_CRITIC_ROUNDS = 2
+MAX_GOAL_CHECK_ROUNDS = 2
 ACTIVE = ("working", "blocked")
 ALL_CMDS = ("unblock", "verify")
 NEEDS = {
@@ -109,7 +111,9 @@ create table if not exists tasks (
   neon_asked_hash text,
   critic_rounds integer default 0,
   reviewed_fingerprint text,
-  merged_sha text
+  merged_sha text,
+  goal_check_rounds integer default 0,
+  goal_checked_fingerprint text
 );
 create index if not exists tasks_terminal on tasks(terminal);
 create table if not exists meta (key text primary key, value text);
@@ -120,6 +124,8 @@ MIGRATIONS = (
     ("critic_rounds", "integer default 0"),
     ("reviewed_fingerprint", "text"),
     ("merged_sha", "text"),
+    ("goal_check_rounds", "integer default 0"),
+    ("goal_checked_fingerprint", "text"),
 )
 
 
@@ -580,6 +586,171 @@ def action_unblock(
     return {"handled": True, "answered": False, "escalated": True, "why": why}
 
 
+def _branch_assessments(store: Store) -> dict[str, dict[str, Any]]:
+    raw = store.get_meta("branch_assessments")
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else {}
+    except ValueError:
+        return {}
+
+
+def _save_branch_assessment(store: Store, branch: str, record: dict[str, Any]) -> None:
+    all_records = _branch_assessments(store)
+    all_records[branch] = record
+    store.set_meta("branch_assessments", json.dumps(all_records))
+
+
+SHELLS = {"zsh", "bash", "sh", "fish", "dash", "ksh", "tcsh", "csh", "pwsh"}
+
+
+def _live_terminal_in(
+    worktree_path: str | Path,
+    terminals: list[dict[str, Any]],
+    *,
+    ignore_terminal: str | None = None,
+) -> str | None:
+    """Return the first live, idle/done agent terminal (never a shell or blocked agent) inside `worktree_path`."""
+    target = os.path.realpath(str(worktree_path))
+    for t in terminals:
+        addr = t.get("address")
+        if not addr or addr == ignore_terminal or t.get("state", "live") != "live" or t.get("parent"):
+            continue
+        st = t.get("status")
+        if isinstance(st, dict):
+            app, state = st.get("app"), st.get("state")
+        else:
+            app, state = t.get("agent"), st
+        if not app or str(app).lower() in SHELLS or state not in ("done", "idle"):
+            continue
+        cwd = t.get("cwd")
+        if not cwd or not os.path.isdir(cwd):
+            continue
+        real_cwd = os.path.realpath(cwd)
+        if real_cwd == target or real_cwd.startswith(target + os.sep):
+            return addr
+    return None
+
+
+def _check_goal_before_finish(
+    store: Store,
+    *,
+    repo: Path,
+    branch: str,
+    folder: str,
+    title: str,
+    author: str,
+    stat: str,
+    commits: str,
+    dirty: bool,
+    fingerprint: str,
+    trigger_terminal: str | None = None,
+    force: bool = False,
+    reader: Callable[[str, int], str] = hc_read,
+    sender: Callable[[str, str], None] = hc_send,
+    goal_check_fn: Callable[..., dict[str, Any]] = check_branch_goal,
+) -> dict[str, Any]:
+    """Check with an agent before declaring a branch's goal finished and merging it."""
+    task = store.by_terminal(trigger_terminal) if trigger_terminal else None
+    output_tail: str | None = None
+    if trigger_terminal:
+        try:
+            output_tail = reader(trigger_terminal, 120)
+        except RuntimeError:
+            output_tail = None
+
+    cache_key = f"{fingerprint}:{question_fingerprint(output_tail or '')}"
+    cached = _branch_assessments(store).get(branch)
+    if not force and cached and cached.get("cache_key") == cache_key:
+        verdict = cached.get("verdict", "NEEDS_USER")
+        status_map = {"READY": "ready", "OBSOLETE": "obsolete", "NEEDS_USER": "needs_user", "ASK_AGENT": "needs_user"}
+        return {"ok": verdict == "READY", "status": status_map.get(verdict, "needs_user"), "cached": True, **cached}
+
+    # Reset ask rounds whenever the branch's git state (fingerprint) moves forward.
+    prev_fp = cached.get("fingerprint") if cached else None
+    prior_rounds = int(cached.get("ask_rounds") or 0) if (cached and prev_fp == fingerprint) else 0
+    if task and prev_fp != fingerprint:
+        store.update(task["id"], goal_check_rounds=0)
+
+    if task:
+        store.update(task["id"], note=f"Checking if goal for {branch} is complete…")
+
+    recent = git(repo, "log", "-n", "10", "--oneline", "--no-color", check=False).stdout.strip()
+    res = goal_check_fn(
+        author=author or (task or {}).get("agent") or "",
+        branch=branch,
+        title=title or f"Branch {branch}",
+        folder=folder,
+        stat=stat,
+        commits=commits,
+        dirty=dirty,
+        recent_commits=recent,
+        output_tail=output_tail,
+    )
+    verdict = res.get("verdict", "NEEDS_USER")
+    message = res.get("message") or ""
+    reviewer = res.get("reviewer", "agent")
+    record: dict[str, Any] = {
+        "verdict": verdict,
+        "message": message,
+        "reviewer": reviewer,
+        "fingerprint": fingerprint,
+        "cache_key": cache_key,
+        "ask_rounds": prior_rounds,
+        "checked_at": now_ms(),
+    }
+
+    if verdict == "READY":
+        record["ask_rounds"] = 0
+        _save_branch_assessment(store, branch, record)
+        if task:
+            store.update(task["id"], goal_check_rounds=0, goal_checked_fingerprint=cache_key)
+        return {"ok": True, **record}
+
+    if verdict == "ASK_AGENT":
+        if trigger_terminal and prior_rounds < MAX_GOAL_CHECK_ROUNDS:
+            next_round = prior_rounds + 1
+            prompt = (
+                f"[herdr-task] Before I merge `{branch}`, please check your goal for this branch "
+                f"(check {next_round}/{MAX_GOAL_CHECK_ROUNDS}):\n"
+                f"{message}\n\n"
+                f"If anything remains, finish and commit it now; otherwise reply confirming the goal is complete and ready to merge."
+            )
+            try:
+                sender(trigger_terminal, prompt)
+                record["ask_rounds"] = next_round
+                _save_branch_assessment(store, branch, record)
+                if task:
+                    store.update(
+                        task["id"],
+                        status="working",
+                        goal_check_rounds=next_round,
+                        goal_checked_fingerprint=cache_key,
+                        needs_you=None,
+                        note=f"Checked with agent on {branch} ({next_round}/{MAX_GOAL_CHECK_ROUNDS})",
+                    )
+                log(f"asked {trigger_terminal} to confirm goal for {branch}")
+                return {"ok": False, "status": "checking_with_agent", **record}
+            except RuntimeError:
+                pass
+        _save_branch_assessment(store, branch, record)
+        if task:
+            store.update(task["id"], goal_checked_fingerprint=cache_key, needs_you=f"Goal unconfirmed ({branch}): {message[:180]}")
+        return {"ok": False, "status": "needs_user", **record}
+
+    _save_branch_assessment(store, branch, record)
+    if verdict == "OBSOLETE":
+        if task:
+            store.update(task["id"], goal_checked_fingerprint=cache_key, note=f"Obsolete: {message[:140]}")
+        return {"ok": False, "status": "obsolete", **record}
+
+    if task:
+        store.update(task["id"], goal_checked_fingerprint=cache_key, needs_you=f"Needs you ({branch}): {message[:180]}")
+    return {"ok": False, "status": "needs_user", **record}
+
+
 def reconcile_main_repo(
     store: Store,
     *,
@@ -590,10 +761,13 @@ def reconcile_main_repo(
     author: str = "",
     context: str = "",
     skip_critic: bool = False,
+    skip_goal_check: bool = False,
     push: bool = True,
     list_terminals: Callable[[], list[dict[str, Any]]] = hc_ls,
+    reader: Callable[[str, int], str] = hc_read,
     sender: Callable[[str, str], None] = hc_send,
     critic_fn: Callable[..., dict[str, Any]] = run_critic,
+    goal_check_fn: Callable[..., dict[str, Any]] = check_branch_goal,
 ) -> dict[str, Any]:
     """Verify, review, commit, and push dirty changes directly on `main` in `~/.config/herdr-app`."""
     if not force:
@@ -611,6 +785,28 @@ def reconcile_main_repo(
         return {"status": "skipped", "why": "unchanged dirty state already reviewed"}
 
     task = store.by_terminal(trigger_terminal) if trigger_terminal else None
+
+    if trigger_terminal and not skip_goal_check:
+        goal = _check_goal_before_finish(
+            store,
+            repo=repo,
+            branch="main",
+            folder=str(repo),
+            title=context or (task or {}).get("title") or "Changes on main",
+            author=author or (task or {}).get("agent") or "",
+            stat=info["stat"],
+            commits="(uncommitted changes on main)",
+            dirty=True,
+            fingerprint=fp,
+            trigger_terminal=trigger_terminal,
+            force=force,
+            reader=reader,
+            sender=sender,
+            goal_check_fn=goal_check_fn,
+        )
+        if not goal.get("ok"):
+            return goal
+
     if task:
         store.update(task["id"], note="Checking Herdr changes…")
 
@@ -718,11 +914,16 @@ def _reconcile_worktree(
     author: str = "",
     title: str = "",
     skip_critic: bool = False,
+    skip_goal_check: bool = False,
+    allow_merge: bool = True,
+    force: bool = False,
     push: bool = True,
+    reader: Callable[[str, int], str] = hc_read,
     sender: Callable[[str, str], None] = hc_send,
     critic_fn: Callable[..., dict[str, Any]] = run_critic,
+    goal_check_fn: Callable[..., dict[str, Any]] = check_branch_goal,
 ) -> dict[str, Any]:
-    """Review, verify, squash-merge, and push one worktree branch of `~/.config/herdr-app`."""
+    """Check goal completion with an agent, verify, squash-merge, and push one worktree branch."""
     repo, base, branch, worktree = ctx["repo"], ctx["base_branch"], ctx["branch"], ctx["worktree"]
     if not branch:
         return {"status": "skipped", "why": "detached HEAD worktree"}
@@ -731,7 +932,66 @@ def _reconcile_worktree(
     try:
         diff = branch_diff(repo, base, branch, worktree)
     except RuntimeError as e:
-        return {"status": "skipped", "why": str(e)}
+        # Unrelated history or missing ref: still consult the branch agent so Anil sees a real verdict.
+        err = str(e)
+        if not skip_goal_check:
+            wt_status = git(worktree, "status", "--porcelain", check=False).stdout.strip() if os.path.isdir(worktree) else ""
+            wt_log = git(worktree, "log", "-n", "5", "--oneline", "--no-color", check=False).stdout.strip() if os.path.isdir(worktree) else ""
+            head_ref = ref_sha(repo, f"refs/heads/{branch}^{{commit}}") or "unknown"
+            goal = _check_goal_before_finish(
+                store,
+                repo=Path(repo),
+                branch=branch,
+                folder=worktree,
+                title=title or f"Branch {branch} ({err})",
+                author=author,
+                stat=f"({err})\n{wt_status}",
+                commits=wt_log or f"({err})",
+                dirty=bool(wt_status),
+                fingerprint=f"{head_ref}:{question_fingerprint(wt_status)}",
+                trigger_terminal=trigger_terminal,
+                force=force,
+                reader=reader,
+                sender=sender,
+                goal_check_fn=goal_check_fn,
+            )
+            return {"status": goal.get("status", "skipped"), "why": err, "assessment": goal}
+        return {"status": "skipped", "why": err}
+
+    if not diff["commits"] and not diff["patch"].strip() and not diff["dirty"]:
+        _save_branch_assessment(
+            store,
+            branch,
+            {"verdict": "OBSOLETE", "message": f"Already in {base} (0 commits ahead, clean worktree)", "reviewer": "git", "checked_at": now_ms()},
+        )
+        return {"status": "no_commits", "why": f"branch {branch} has no commits ahead of {base}"}
+
+    head_sha = diff["head_sha"]
+    dirty_fp = question_fingerprint(diff["dirty"]) if diff["dirty"] else "clean"
+
+    if not skip_goal_check:
+        goal = _check_goal_before_finish(
+            store,
+            repo=Path(repo),
+            branch=branch,
+            folder=worktree,
+            title=title or f"Branch {branch}",
+            author=author or (task or {}).get("agent") or "",
+            stat=diff["stat"] or diff["dirty"],
+            commits=diff["commits"],
+            dirty=bool(diff["dirty"]),
+            fingerprint=f"{head_sha}:{dirty_fp}",
+            trigger_terminal=trigger_terminal,
+            force=force,
+            reader=reader,
+            sender=sender,
+            goal_check_fn=goal_check_fn,
+        )
+        if not goal.get("ok"):
+            return goal
+
+    if not allow_merge:
+        return {"status": "ready_for_approval", "head_sha": head_sha, "why": "goal check passed; awaiting approval to merge legacy branch"}
 
     if diff["dirty"]:
         if trigger_terminal and task and int(task.get("critic_rounds") or 0) < MAX_CRITIC_ROUNDS:
@@ -750,10 +1010,6 @@ def _reconcile_worktree(
             store.update(task["id"], needs_you=f"Uncommitted changes in worktree on {branch}")
         return {"status": "dirty_worktree", "why": "worktree has uncommitted changes"}
 
-    if not diff["commits"] and not diff["patch"].strip():
-        return {"status": "no_commits", "why": f"branch {branch} has no commits ahead of {base}"}
-
-    head_sha = diff["head_sha"]
     if task and task.get("reviewed_fingerprint") == head_sha:
         return {"status": "skipped", "why": f"commit {head_sha[:7]} already reviewed"}
 
@@ -852,12 +1108,15 @@ def action_verify(
     repo: Path = HERDR_REPO,
     lookup: Callable[[str], dict[str, Any] | None] = hc_get,
     list_terminals: Callable[[], list[dict[str, Any]]] = hc_ls,
+    reader: Callable[[str, int], str] = hc_read,
     sender: Callable[[str, str], None] = hc_send,
     critic_fn: Callable[..., dict[str, Any]] = run_critic,
+    goal_check_fn: Callable[..., dict[str, Any]] = check_branch_goal,
     skip_critic: bool = False,
+    skip_goal_check: bool = False,
     push: bool = True,
 ) -> dict[str, Any]:
-    """Verify & merge/commit changes after a Herdr agent finishes a turn."""
+    """Check goal completion with an agent, verify & merge/commit after a Herdr agent finishes a turn."""
     t = lookup(terminal)
     task = store.by_terminal(terminal)
     folder = (t or {}).get("cwd") or (task or {}).get("folder")
@@ -877,10 +1136,13 @@ def action_verify(
             author=author,
             context=title,
             skip_critic=skip_critic,
+            skip_goal_check=skip_goal_check,
             push=push,
             list_terminals=list_terminals,
+            reader=reader,
             sender=sender,
             critic_fn=critic_fn,
+            goal_check_fn=goal_check_fn,
         )
 
     return _reconcile_worktree(
@@ -890,9 +1152,12 @@ def action_verify(
         author=author,
         title=title,
         skip_critic=skip_critic,
+        skip_goal_check=skip_goal_check,
         push=push,
+        reader=reader,
         sender=sender,
         critic_fn=critic_fn,
+        goal_check_fn=goal_check_fn,
     )
 
 
@@ -903,12 +1168,16 @@ def action_reconcile(
     force: bool = False,
     ignore_terminal: str | None = None,
     skip_critic: bool = False,
+    skip_goal_check: bool = False,
+    include_legacy: bool = False,
     push: bool = True,
     list_terminals: Callable[[], list[dict[str, Any]]] = hc_ls,
+    reader: Callable[[str, int], str] = hc_read,
     sender: Callable[[str, str], None] = hc_send,
     critic_fn: Callable[..., dict[str, Any]] = run_critic,
+    goal_check_fn: Callable[..., dict[str, Any]] = check_branch_goal,
 ) -> dict[str, Any]:
-    """Reconcile all unmerged changes on `main` and eligible active worktrees of `~/.config/herdr-app`."""
+    """Reconcile unmerged changes on `main` and check each worktree branch with an agent before merging."""
     terminals = list_terminals()
     main_res = reconcile_main_repo(
         store,
@@ -916,10 +1185,13 @@ def action_reconcile(
         force=force,
         ignore_terminal=ignore_terminal,
         skip_critic=skip_critic,
+        skip_goal_check=skip_goal_check,
         push=push,
         list_terminals=lambda: terminals,
+        reader=reader,
         sender=sender,
         critic_fn=critic_fn,
+        goal_check_fn=goal_check_fn,
     )
 
     worktree_results: list[dict[str, Any]] = []
@@ -940,23 +1212,28 @@ def action_reconcile(
         if not branch:
             skipped_worktrees.append({"worktree": wt_path, "why": "detached HEAD"})
             continue
-        is_claude_wt = real_wt.startswith(claude_wt_root + os.sep)
-        is_tracked = any(f == real_wt or f.startswith(real_wt + os.sep) for f in tracked_folders)
-        if not (is_claude_wt or is_tracked):
-            skipped_worktrees.append({"worktree": wt_path, "branch": branch, "why": "legacy/untracked worktree (skipped)"})
-            continue
         busy = _active_terminals_in(wt_path, terminals, ignore_terminal=ignore_terminal)
         if busy and not force:
             skipped_worktrees.append({"worktree": wt_path, "branch": branch, "why": f"agent working ({', '.join(busy)})"})
             continue
+        is_claude_wt = real_wt.startswith(claude_wt_root + os.sep)
+        is_tracked = any(f == real_wt or f.startswith(real_wt + os.sep) for f in tracked_folders)
+        allow_merge = bool(is_claude_wt or is_tracked or include_legacy)
+        live_term = _live_terminal_in(wt_path, terminals, ignore_terminal=ignore_terminal) if allow_merge else None
         ctx = {"repo": str(repo), "base_branch": base_branch, "worktree": wt_path, "branch": branch, "is_main": False}
         res = _reconcile_worktree(
             store,
             ctx,
+            trigger_terminal=live_term,
             skip_critic=skip_critic,
+            skip_goal_check=skip_goal_check,
+            allow_merge=allow_merge,
+            force=force,
             push=push,
+            reader=reader,
             sender=sender,
             critic_fn=critic_fn,
+            goal_check_fn=goal_check_fn,
         )
         worktree_results.append({"worktree": wt_path, "branch": branch, **res})
 
@@ -1076,6 +1353,7 @@ def status_report(store: Store, repo: Path = HERDR_REPO) -> dict[str, Any]:
     info = main_diff(repo) if repo.is_dir() else {"dirty": False, "all_files": []}
     wts = list_worktrees(repo) if repo.is_dir() else []
     base = (wts[0]["branch"] if wts else None) or "main"
+    assessments = _branch_assessments(store)
     wt_summary = []
     for wt in wts[1:]:
         branch = wt["branch"]
@@ -1089,7 +1367,13 @@ def status_report(store: Store, repo: Path = HERDR_REPO) -> dict[str, Any]:
                     capture_output=True, text=True, timeout=15,
                 )
                 ahead = int(r.stdout.strip()) if r.returncode == 0 and r.stdout.strip().isdigit() else None
-        wt_summary.append({"path": wt["path"], "branch": branch, "ahead": ahead})
+        saved = assessments.get(branch or "")
+        wt_summary.append({
+            "path": wt["path"],
+            "branch": branch,
+            "ahead": ahead,
+            "assessment": {"verdict": saved["verdict"], "message": saved["message"]} if saved else None,
+        })
     return {
         "health": health(store),
         "repo": str(repo),
@@ -1128,6 +1412,7 @@ def main(argv: list[str] | None = None) -> None:
     p_rec = sub.add_parser("reconcile", help="Verify, review, and reconcile unmerged changes in ~/.config/herdr-app")
     p_rec.add_argument("--force", action="store_true", help="Ignore active agents and previous review fingerprint")
     p_rec.add_argument("--ignore-terminal", default=None, help="Ignore a specific terminal when checking active agents")
+    p_rec.add_argument("--include-legacy", action="store_true", help="Allow merging legacy worktrees whose goal check returns READY")
     p_rec.add_argument("--skip-critic", action="store_true", help="Run deterministic checks only (skip LLM review)")
     p_rec.add_argument("--no-push", action="store_true", help="Commit/merge locally without pushing to origin")
     p_rec.add_argument("--quiet", action="store_true", help="Suppress JSON stdout (keep log lines)")
@@ -1155,6 +1440,7 @@ def main(argv: list[str] | None = None) -> None:
             store,
             force=args.force,
             ignore_terminal=args.ignore_terminal,
+            include_legacy=args.include_legacy,
             skip_critic=args.skip_critic,
             push=not args.no_push,
         )
