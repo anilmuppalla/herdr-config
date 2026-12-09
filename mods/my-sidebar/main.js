@@ -1000,7 +1000,7 @@ export default class Spaces extends View {
     const draw = (r, card = false) => (collapsed ? [this.compact(r, t)] : [this.row(r, t, card), ...this.agentRows(this.spaceAgents(r.w.id), t)]);
     // The rows' elements, and where the active space's own row is among them. On the
     // rail a line closes the pinned spaces that start each group.
-    const drawn = (list) => {
+    const drawn = (list, card = false) => {
       const els = [];
       let at = -1, after = false;
       for (const r of list) {
@@ -1008,27 +1008,30 @@ export default class Spaces extends View {
         if (after && !pin) els.push(railCell(div().w(18).h(1).my(3).bg(t.border)));
         after = pin;
         if (r.w.active) at = els.length;
-        els.push(...draw(r));
+        els.push(...draw(r, card));
       }
       return { els, at };
     };
-    // The Pinned card: one child of the list, above the machines.
+    // The Pinned section, above the machines: a tinted header, its rows, a closing line.
+    // Its rows stay direct children of the list, which scrolls to one by its index.
     const card = [];
+    // Where the active space's row lands among the children this returns: the list scrolls by its direct
+    // children, and the Pinned section, machine headers, login notes and loading rows count too.
+    this.activeAt = -1;
     if (pinned.length || loose.length) {
       const count = pinned.filter((r) => pinnedIds.has(r.w.id)).length + loose.length;
-      card.push(v_flex().id("pinned").flex_none().gap(2).p(4).mb(6).rounded(10).bg(t.raised).border_1().border_color(t.accent + "40")
-        .child(h_flex().h(24).px(6).gap(6).items_center().text_size(11.5).font_medium()
-          .child(svg("mods/workspace-chrome/pin.svg").size(12).flex_none().text_color(t.accent))
-          .child(div().text_color(t.foreground).child("Pinned"))
-          .child(div().text_color(t.dim).child(String(count))))
-        .children(pinned.flatMap((r) => draw(r, true)))
-        .children(this.agentRows(loose, t, true)));
+      const d = drawn(pinned, true);
+      if (d.at >= 0) this.activeAt = 1 + d.at;
+      card.push(h_flex().id("pinned").h(26).flex_none().px(8).gap(7).items_center().rounded(8).bg(t.accent + "1f")
+        .text_size(11.5).font_medium().text_color(t.accent)
+        .child(svg("mods/workspace-chrome/pin.svg").size(12).flex_none())
+        .child(div().child("Pinned"))
+        .child(div().text_color(t.dim).child(String(count))),
+        ...d.els, ...this.agentRows(loose, t, true),
+        div().flex_none().h(1).mx(8).my(5).bg(t.border));
     }
-    // Where the active space's row lands among the children this returns: the list scrolls by its direct
-    // children, and the card, machine headers, login notes and loading rows count too.
-    this.activeAt = pinned.some((r) => r.w.active) ? 0 : -1;
     let before = card.length;
-    const remote = [...new Set([...rows.map(r => r.w.machine).filter(Boolean), ...this.machines.map(m => m.name), ...Object.keys(this.reconnecting)])].sort();
+    const remote = [...new Set([...[...pinned, ...rows].map(r => r.w.machine).filter(Boolean), ...this.machines.map(m => m.name), ...Object.keys(this.reconnecting)])].sort();
     const loading = m => {
       const layout = machines().find(k => k.name === m)?.layout;
       return layout === "loading" || (!layout && this.machines.some(k => k.name === m && k.state === "connected"))
