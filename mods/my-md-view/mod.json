@@ -1,0 +1,5 @@
+{
+  "place": "none",
+  "title": "Reply viewer",
+  "overlay": { "kind": "dialog", "width": 920, "height": 0.9 }
+}

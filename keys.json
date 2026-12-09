@@ -17,6 +17,7 @@
     "cmd-shift-l": "layout.switch",
     "cmd-n": "mod.open:claude-worktree",
     "cmd-p": "mod.open:my-picker",
+    "cmd-shift-m": "mod.open:my-md-view",
     "cmd-shift-p": "app.palette",
     "cmd-shift-e": "my-workspace-status.open-in-cursor",
     "cmd-,": "app.settings",
