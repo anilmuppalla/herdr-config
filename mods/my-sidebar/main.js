@@ -4,6 +4,7 @@
 // name, the repo its first terminal is in now, only where unusual: branch, ahead/behind.
 // Click to switch, right-click for its menu, drag to reorder. The sort (my-agents' menu,
 // `agents.sort`) orders the spaces: as arranged, most urgent agent first, or last updated.
+// Pinned spaces and pinned agents leave their place for a Pinned card at the top.
 // Activity: agent sessions as tasks (`tasks/herdr-task board-data`), by what they need from Anil.
 // Spaces and git come from spaces-pr, agent rows from my-agents.
 
@@ -79,6 +80,10 @@ async function both(a, b) {
 // What a stored color name looks like on an avatar (the same in every mod
 // that draws space avatars): one strong color per hue, light and dark alike.
 const MARK = { ansi6: "#22a99a", ansi3: "#e3814f", ansi4: "#5b8def", ansi5: "#8b7cf6", ansi2: "#3fae6a", ansi1: "#d9649a" };
+const spaceFill = (t, id) => {
+  const c = (shared("space.colors") ?? {})[id] ?? "ansi6";
+  return c.startsWith("#") ? c : (MARK[c] ?? t[c]);
+};
 
 // Keep the whole leading emoji in the avatar (same rule in spaces and picker).
 // Newer pictographs such as 🖥 may be drawn as emoji without VS16. A trailing
@@ -181,6 +186,7 @@ export default class Spaces extends View {
     this.showOlder = false;
     this.foldedAgents = new Set(); // agents whose sub-agents are folded away
     this.hovered = null; // the agent row under the pointer: it shows the pin and end buttons
+    this.loose = new Set(); // pinned agents of unpinned spaces: drawn in the Pinned card, not under their space
     this.tasks = [];
     this.health = null;
     this.tasksError = null;
@@ -577,12 +583,18 @@ export default class Spaces extends View {
     this.ag = { listed, trees, urgency, names, bySpace, everyBySpace, shown: focused()?.agent };
   }
 
-  // Agent navigation (agent.next) follows the rows: those in view first, then the ones
-  // under a folded machine or behind "Show older spaces".
-  publishOrder(rows, hidden = []) {
-    const of = (list) => list.flatMap((r) => (this.ag.bySpace.get(r.w.id) ?? []).filter((a) => !a.plain).map((a) => a.address));
+  // A space's agents as drawn under it: its pinned ones are in the Pinned card when it isn't.
+  spaceAgents(id) {
+    return (this.ag.bySpace.get(id) ?? []).filter((a) => !this.loose.has(a.address));
+  }
+
+  // Agent navigation (agent.next) follows the rows: the Pinned card's first, then those in
+  // view, then the ones under a folded machine or behind "Show older spaces".
+  publishOrder(rows, hidden = [], pinned = [], loose = []) {
+    const of = (list) => list.flatMap((r) => this.spaceAgents(r.w.id).filter((a) => !a.plain).map((a) => a.address));
     const open = (r) => !this.folded.has(r.w.machine ?? null);
-    setAgentOrder([...of(rows.filter(open)), ...of(rows.filter((r) => !open(r))), ...of(hidden)]);
+    setAgentOrder([...of(pinned), ...loose.filter((a) => !a.plain).map((a) => a.address),
+      ...of(rows.filter(open)), ...of(rows.filter((r) => !open(r))), ...of(hidden)]);
   }
 
   // Live sub-agents of `addr`, depth first, each with the tree lines in front of it.
@@ -597,8 +609,9 @@ export default class Spaces extends View {
 
   // The spaces as the sort wants them. A checkout and its worktrees move together.
   // "grouped" keeps the arranged order; "priority" puts the most urgent agent's space
-  // first; "recent" the latest agent change. Pinned spaces stay first. Older spaces
-  // (nothing to look at, no change in OLDER_MS) wait behind "Show older spaces".
+  // first; "recent" the latest agent change. Pinned spaces (with their checkout or
+  // worktrees) go apart, for the Pinned card. Older spaces (nothing to look at, no
+  // change in OLDER_MS) wait behind "Show older spaces": `hidden`.
   arranged(rows) {
     const sort = sortId();
     const pinned = new Set(shared("space.pinned") ?? []);
@@ -623,10 +636,12 @@ export default class Spaces extends View {
     // Within a machine only: its rows stay together under its header.
     const machineAt = new Map();
     for (const b of blocks) if (!machineAt.has(b.machine)) machineAt.set(b.machine, machineAt.size);
-    kept.sort((a, b) => machineAt.get(a.machine) - machineAt.get(b.machine) || b.pinned - a.pinned || order(a, b) || a.n - b.n);
-    const out = kept.flatMap((b) => b.rows);
-    this.publishOrder(out, this.showOlder ? [] : blocks.filter((b) => b.older).flatMap((b) => b.rows));
-    return out;
+    kept.sort((a, b) => machineAt.get(a.machine) - machineAt.get(b.machine) || order(a, b) || a.n - b.n);
+    return {
+      pinned: kept.filter((b) => b.pinned).flatMap((b) => b.rows),
+      rows: kept.filter((b) => !b.pinned).flatMap((b) => b.rows),
+      hidden: this.showOlder ? [] : blocks.filter((b) => b.older).flatMap((b) => b.rows),
+    };
   }
 
   // Working: a spinner; blocked: "Needs you"; done: a dot; idle: a ring (my-agents' marks).
@@ -697,10 +712,19 @@ export default class Spaces extends View {
       .child(label);
   }
 
-  // A space's agents under its row, each with its live sub-agents.
-  agentRows(space, t) {
-    const { listed, trees, names, bySpace, shown } = this.ag;
-    return (bySpace.get(space) ?? []).flatMap((a) => {
+  // A pinned agent's space, in the Pinned card: its color and name.
+  spaceTag(t, id) {
+    const s = spaces().find((x) => x.id === id);
+    return h_flex().flex_none().max_w(96).gap(4).items_center().text_size(11).text_color(t.dim)
+      .child(div().size(6).rounded(3).flex_none().bg(spaceFill(t, id)))
+      .child(div().min_w(0).truncate().child(s?.name ?? ""));
+  }
+
+  // Agents' rows (a space's, under its row), each with its live sub-agents; `tag`: say
+  // which space each is in.
+  agentRows(list, t, tag = false) {
+    const { listed, trees, names, shown } = this.ag;
+    return list.flatMap((a) => {
       const pic = this.agentPic(t, a.program, 14, a.status);
       const kids = trees.get(a.address);
       const open = !this.foldedAgents.has(a.address);
@@ -758,6 +782,7 @@ export default class Spaces extends View {
         .child(mark)
         .when(Boolean(pic), (el) => el.child(pic))
         .child(div().flex_1().min_w(0).truncate().text_color((a.status === "idle" || a.plain) && !a.focused ? t.muted : t.foreground).child(names.get(a.address)))
+        .when(tag, (el) => el.child(this.spaceTag(t, a.space)))
         .when(Boolean(machine), (el) => el.child(div().flex_none().text_size(10).text_color(t.dim).child(machine)))
         .when(sv.length > 0, (el) => el.child(this.serverBadge(t, a.address, sv)))
         .when(kids.length > 0, (el) => el.child(fold))
@@ -934,22 +959,49 @@ export default class Spaces extends View {
   grouped(t, collapsed) {
     // The rail draws no tree, so it keeps the model's order: its numbers then read
     // 1, 2, 3 and match space.select (ctrl-1...).
-    const rows = collapsed ? this.ordered().sort((a, b) => a.i - b.i) : this.arranged(this.ordered());
-    const draw = (r) => (collapsed ? [this.compact(r, t)] : [this.row(r, t), ...this.agentRows(r.w.id, t)]);
-    // The rows' elements, and where the active space's own row is among them.
+    const { pinned, rows, hidden } = collapsed ? { pinned: [], rows: this.ordered().sort((a, b) => a.i - b.i), hidden: [] }
+      : this.arranged(this.ordered());
+    const pinnedIds = new Set(shared("space.pinned") ?? []);
+    // Pinned agents of the other spaces, in the spaces' order: they move to the card.
+    const inCard = new Set(pinned.map((r) => r.w.id));
+    const spot = new Map(spaces().map((s, i) => [s.id, i]));
+    const loose = collapsed ? [] : [...this.ag.bySpace.entries()]
+      .filter(([s]) => spot.has(s) && !inCard.has(s))
+      .sort(([a], [b]) => spot.get(a) - spot.get(b))
+      .flatMap(([, list]) => list.filter((a) => a.pinned));
+    this.loose = new Set(loose.map((a) => a.address));
+    if (!collapsed) this.publishOrder(rows, hidden, pinned, loose);
+    const draw = (r, card = false) => (collapsed ? [this.compact(r, t)] : [this.row(r, t, card), ...this.agentRows(this.spaceAgents(r.w.id), t)]);
+    // The rows' elements, and where the active space's own row is among them. On the
+    // rail a line closes the pinned spaces that start each group.
     const drawn = (list) => {
       const els = [];
-      let at = -1;
+      let at = -1, after = false;
       for (const r of list) {
+        const pin = collapsed && pinnedIds.has(r.w.id);
+        if (after && !pin) els.push(railCell(div().w(18).h(1).my(3).bg(t.border)));
+        after = pin;
         if (r.w.active) at = els.length;
         els.push(...draw(r));
       }
       return { els, at };
     };
+    // The Pinned card: one child of the list, above the machines.
+    const card = [];
+    if (pinned.length || loose.length) {
+      const count = pinned.filter((r) => pinnedIds.has(r.w.id)).length + loose.length;
+      card.push(v_flex().id("pinned").flex_none().gap(2).p(4).mb(6).rounded(10).bg(t.raised).border_1().border_color(t.accent + "40")
+        .child(h_flex().h(24).px(6).gap(6).items_center().text_size(11.5).font_medium()
+          .child(svg("mods/workspace-chrome/pin.svg").size(12).flex_none().text_color(t.accent))
+          .child(div().text_color(t.foreground).child("Pinned"))
+          .child(div().text_color(t.dim).child(String(count))))
+        .children(pinned.flatMap((r) => draw(r, true)))
+        .children(this.agentRows(loose, t, true)));
+    }
     // Where the active space's row lands among the children this returns: the list scrolls by its direct
-    // children, and machine headers, login notes and loading rows count too.
-    this.activeAt = -1;
-    let before = 0;
+    // children, and the card, machine headers, login notes and loading rows count too.
+    this.activeAt = pinned.some((r) => r.w.active) ? 0 : -1;
+    let before = card.length;
     const remote = [...new Set([...rows.map(r => r.w.machine).filter(Boolean), ...this.machines.map(m => m.name), ...Object.keys(this.reconnecting)])].sort();
     const loading = m => {
       const layout = machines().find(k => k.name === m)?.layout;
@@ -958,10 +1010,10 @@ export default class Spaces extends View {
     };
     const loadingRow = m => h_flex().id(`machine-loading-${m ?? "local"}`).h(28).flex_none().px(collapsed ? 0 : 8).items_center().when(collapsed, el => el.justify_center()).text_size(12).text_color(t.dim).child(collapsed ? "…" : "Loading…");
     if (!remote.length) {
-      if (loading(null) && !rows.length) return [loadingRow(null)];
+      if (loading(null) && !rows.length) return [...card, loadingRow(null)];
       const d = drawn(rows);
-      this.activeAt = d.at;
-      return d.els;
+      if (d.at >= 0) this.activeAt = before + d.at;
+      return [...card, ...d.els];
     }
     const machineNames = [null, ...remote];
     // In the rail, groups follow their first row so the numbers go up down it.
@@ -970,8 +1022,10 @@ export default class Spaces extends View {
       const first = (m) => rows.find((r) => (r.w.machine ?? null) === m)?.i ?? Number.MAX_SAFE_INTEGER;
       machineNames.sort((a, b) => first(a) - first(b));
     }
-    return machineNames.flatMap((m) => {
+    return [...card, ...machineNames.flatMap((m) => {
       const mine = rows.filter((r) => (r.w.machine ?? null) === m);
+      // Its spaces are all in the card: nothing to offer under its header.
+      const carded = !mine.length && pinned.some((r) => (r.w.machine ?? null) === m);
       const repair = this.reconnecting[m];
       const machine = this.machines.find(k => k.name === m) ?? repair?.machine;
       const connected = !m || machine?.state === "connected";
@@ -1025,12 +1079,12 @@ export default class Spaces extends View {
             .on_click((_e, cx) => { cx.stop_propagation(); cx.write_to_clipboard(login); this.copiedLogin = login; cx.notify(); })
             .child(this.copiedLogin === login ? "Copied" : "Copy")))] : [];
       const d = drawn(mine);
-      const items = [cell(head), ...guidance, ...(folded ? [] : mine.length ? d.els : [loading(m) ? loadingRow(m) : cell(empty)])];
+      const items = [cell(head), ...guidance, ...(folded || carded ? [] : mine.length ? d.els : [loading(m) ? loadingRow(m) : cell(empty)])];
       const first = folded ? -1 : d.at;
       if (first >= 0) this.activeAt = before + 1 + guidance.length + first;
       before += items.length;
       return items;
-    });
+    })];
   }
 
   // Only what's unusual, after the name: "herdr \u00b7 spike #12 \u21912 \u21931". The repo
@@ -1068,7 +1122,8 @@ export default class Spaces extends View {
       .when(g.behind > 0, (el) => el.child(div().flex_none().text_color(t.ansi1).child(`\u2193${g.behind}`)));
   }
 
-  row({ w, i, g, known, tree }, t) {
+  // `card`: drawn in the Pinned card, where another machine's space says which.
+  row({ w, i, g, known, tree }, t, card = false) {
     const on = w.active;
     const fromIndex = this.pressed === null ? -1 : spaces().findIndex(s => s.id === this.pressed);
     const colors = shared("space.colors") ?? {};
@@ -1133,6 +1188,7 @@ export default class Spaces extends View {
               : known ? svg(`mods/my-sidebar/${g ? "code" : "labs"}.svg`).size(12).text_color("#ffffff") : spaceAvatar(w.name))))
           .child(div().flex_initial().flex_shrink(NAME_SHRINK).min_w(SIDE_MIN).truncate().text_color(done ? t.dim : t.foreground).child(w.name))
           .child(g ? this.gitTail(g, tree, w.name, t) : div().flex_1())
+          .when(card && Boolean(w.machine), el => el.child(div().flex_none().text_size(10).text_color(t.dim).child(w.machine)))
           .when((shared("space.pinned") ?? []).includes(w.id), el => el.child(svg("mods/workspace-chrome/pin.svg").size(11).flex_none().text_color(t.dim))),
       );
   }
@@ -1177,6 +1233,7 @@ export default class Spaces extends View {
     if (changed) setShared("space.colors", kept);
     const activity = !collapsed && this.mode === "activity";
     this.readAgents();
+    this.loose = new Set();
     const list = activity ? [] : this.grouped(t, collapsed);
     // Off the Spaces list, the spaces' bookkeeping (new ones shown, pinned first) and the agent order still run.
     if (activity || collapsed) this.publishOrder(activity ? this.ordered() : spaces().map((w) => ({ w })));
