@@ -20,5 +20,5 @@
   "terminal_cell_width": 1,
   "terminal_scroll_speed": 1,
   "ui_font": "Inter",
-  "minimum_contrast": 1
+  "minimum_contrast": 1.6
 }
