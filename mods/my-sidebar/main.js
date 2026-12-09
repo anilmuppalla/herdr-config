@@ -9,7 +9,7 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { spaces, machines, panes, agents, terminals, focused, setAgentOrder, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout, home, checking, notify } from "herdr";
+import { spaces, machines, panes, agents, terminals, focused, setAgentOrder, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout, home, appHome, checking, notify } from "herdr";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -146,6 +146,7 @@ function agentIcon(p, size, color) {
 }
 
 const TASKS_MS = 5000;
+const SERVERS_MS = 5000;
 const STAGE = { working: "work", blocked: "work", done: "done" };
 
 export default class Spaces extends View {
@@ -186,10 +187,15 @@ export default class Spaces extends View {
     this.open = new Set(); // Activity sections opened: "done"
     this.waking = new Set();
     this.tasksShown = "";
+    this.servers = {}; // terminal address -> [{ port, name, pid, ports }]
+    this.serversShown = "";
     if (checking()) return;
     this.herdrTask = `${home()}/.config/herdr-app/tasks/herdr-task`;
+    this.serversScan = `${appHome()}/mods/my-sidebar/servers.py`;
     this.refreshTasks(cx);
     cx.timer.every(TASKS_MS, (cx) => { if (window()?.visible !== false) this.refreshTasks(cx); });
+    this.refreshServers(cx);
+    cx.timer.every(SERVERS_MS, (cx) => { if (window()?.visible !== false) this.refreshServers(cx); });
     this.refreshMachines(cx);
     cx.timer.every(15000, cx => this.refreshMachines(cx));
     // Refresh only when the refs could have changed (see `due`).
@@ -648,6 +654,49 @@ export default class Spaces extends View {
     };
   }
 
+  // Background TCP servers running under an agent (plus its folded sub-agents, if folded).
+  serversFor(address, kids = [], folded = false) {
+    const mine = this.servers[address] ?? [];
+    if (!folded || !kids.length) return mine;
+    const byPort = new Map();
+    for (const s of [...mine, ...kids.flatMap((k) => this.servers[k.t.address] ?? [])]) {
+      if (!byPort.has(s.port)) byPort.set(s.port, s);
+    }
+    return [...byPort.values()].sort((a, b) => a.port - b.port);
+  }
+
+  serverBadge(t, key, list) {
+    if (!list?.length) return null;
+    const primary = list[0];
+    const extra = list.length - 1;
+    const label = extra > 0 ? `:${primary.port} +${extra}` : `:${primary.port}`;
+    const tip = list.length === 1
+      ? `Running server: localhost:${primary.port} (${primary.name}) — click to open`
+      : `Running servers: ${list.map((s) => `localhost:${s.port} (${s.name})`).join(", ")} — click to open :${primary.port}`;
+    return h_flex()
+      .id(`srv-${key}`)
+      .flex_none()
+      .h(18)
+      .px(5)
+      .gap(4)
+      .rounded(5)
+      .bg(t.ansi2 + "1f")
+      .items_center()
+      .text_size(10.5)
+      .font_medium()
+      .text_color(t.ansi2)
+      .cursor_pointer()
+      .hover((s) => s.bg(t.ansi2 + "33"))
+      .tooltip(tip)
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => {
+        cx.stop_propagation();
+        exec("open", [`http://localhost:${primary.port}`]).catch(() => {});
+      })
+      .child(div().size(5).rounded(3).flex_none().bg(t.ansi2))
+      .child(label);
+  }
+
   // A space's agents under its row, each with its live sub-agents.
   agentRows(space, t) {
     const { listed, trees, names, bySpace, shown } = this.ag;
@@ -655,6 +704,7 @@ export default class Spaces extends View {
       const pic = this.agentPic(t, a.program, 14, a.status);
       const kids = trees.get(a.address);
       const open = !this.foldedAgents.has(a.address);
+      const sv = this.serversFor(a.address, kids, !open);
       const toggle = (_e, cx) => {
         cx.stop_propagation();
         open ? this.foldedAgents.add(a.address) : this.foldedAgents.delete(a.address);
@@ -704,6 +754,7 @@ export default class Spaces extends View {
         .when(Boolean(pic), (el) => el.child(pic))
         .child(div().flex_1().min_w(0).truncate().text_color((a.status === "idle" || a.plain) && !a.focused ? t.muted : t.foreground).child(names.get(a.address)))
         .when(Boolean(machine), (el) => el.child(div().flex_none().text_size(10).text_color(t.dim).child(machine)))
+        .when(sv.length > 0, (el) => el.child(this.serverBadge(t, a.address, sv)))
         .when(kids.length > 0, (el) => el.child(fold))
         .when(this.hovered === a.address, (el) => el.child(pin).child(kill))
         .when(this.hovered !== a.address && Boolean(a.pinned), (el) => el.child(svg("mods/workspace-chrome/pin.svg").size(11).flex_none().text_color(t.dim)))
@@ -713,6 +764,7 @@ export default class Spaces extends View {
         const k = s.t;
         const kstatus = kidStatus(k, listed);
         const kpic = this.agentPic(t, k.program, 13, kstatus);
+        const ksv = this.servers[k.address] ?? [];
         return h_flex().id(`sub-${k.address}`).pl(50).pr(8).h(24).flex_none().rounded(8).items_center().text_size(12)
           .when(k.address === shown, (el) => el.bg(t.raised))
           .hover((el) => el.bg(t.hover))
@@ -723,9 +775,29 @@ export default class Spaces extends View {
             .when(l === "└" || l === "├", (el) => el.border_b(1.5).rounded_bl(6))))
           .when(Boolean(kpic), (el) => el.child(div().mr(8).child(kpic)))
           .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(k.name || k.template || k.program?.name || k.address))
+          .when(ksv.length > 0, (el) => el.child(div().ml(6).child(this.serverBadge(t, k.address, ksv))))
           .when(kstatus === "blocked", (el) => el.child(this.status(t, kstatus, true)));
       });
       return [row, ...subs];
+    });
+  }
+
+  refreshServers(cx) {
+    if (this.loadingServers) return;
+    this.loadingServers = true;
+    cx.spawn(async (cx) => {
+      try {
+        const r = await exec("python3", ["-I", this.serversScan], { timeout: 10000 });
+        if (r.code === 0 && r.stdout.trim()) {
+          const data = JSON.parse(r.stdout);
+          if (data && typeof data === "object" && !Array.isArray(data)) this.servers = data;
+        }
+      } catch {}
+      finally {
+        this.loadingServers = false;
+        const shown = JSON.stringify(this.servers);
+        if (shown !== this.serversShown) { this.serversShown = shown; cx.notify(); }
+      }
     });
   }
 
@@ -797,11 +869,13 @@ export default class Spaces extends View {
       : task.status === "working" ? t.working : t.idle;
     const doing = task.needs_you || (task.status === "working" && titles.get(task.terminal)) || task.note || task.agent || "";
     const when = task.status === "done" ? task.done_at : task.updated_at;
+    const sv = task.terminal ? (this.servers[task.terminal] ?? []) : [];
     return v_flex().id(`task-${task.id}`).flex_none().gap(2).px(8).py(6).rounded(8)
       .when(opens, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.openTask(task, cx)))
       .child(h_flex().gap(8).items_center()
         .child(div().size(8).rounded(4).flex_none().bg(color ?? t.dim))
         .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).when(Boolean(task.needs_you), (el) => el.font_semibold()).child(task.title))
+        .when(sv.length > 0, (el) => el.child(this.serverBadge(t, `task-${task.id}`, sv)))
         .child(div().flex_none().text_size(11).text_color(t.dim).child(when ? age(when) : "")))
       .child(h_flex().gap(8).items_center().pl(16).text_size(11.5)
         .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(doing))
