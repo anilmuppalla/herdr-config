@@ -43,6 +43,16 @@ from herdr_git import (
     run_tree_checks,
     squash_merge_branch,
 )
+from herdr_pr_watch import (
+    PR_WATCH_SEC,
+    action_pr_watch,
+    init_pr_watch_schema,
+    is_pr_watch_enabled,
+    list_pr_watches,
+    pr_watch_status,
+    reset_pr_watch,
+    set_pr_watch_paused,
+)
 from herdr_workers import (
     ask_neon_unblock,
     check_branch_goal,
@@ -141,6 +151,7 @@ class Store:
             if col not in existing:
                 self.db.execute(f"alter table tasks add column {col} {spec}")
         self.db.commit()
+        init_pr_watch_schema(self.db)
 
     def by_terminal(self, terminal: str) -> dict[str, Any] | None:
         row = self.db.execute(
@@ -437,6 +448,9 @@ class ActionDispatcher:
 
     def reconcile(self) -> None:
         self.start("reconcile", ["reconcile"])
+
+    def pr_watch(self) -> None:
+        self.start("pr-watch", ["pr-watch", "run"])
 
     def dispatch(self, address: str, prev: str | None, status: dict[str, Any], *, new_turn: bool = False) -> None:
         state = status.get("state")
@@ -1291,12 +1305,13 @@ def run_daemon() -> None:
     store = Store()
     tracker = Tracker(store, hc_get)
     dispatcher = ActionDispatcher()
-    log("started (tracking sessions, Neon unblock, critic verify & Herdr reconcile)")
+    log("started (tracking sessions, Neon unblock, critic verify, Herdr reconcile & PR CI watch)")
     while True:
         q: "queue.Queue[dict[str, Any] | None]" = queue.Queue()
         threading.Thread(target=_read_events, args=(q,), daemon=True).start()
         next_beat = 0.0
         next_reconcile = time.time() + 5.0  # reconcile shortly after boot/reconnect
+        next_pr_watch = time.time() + 10.0  # check open PR CI shortly after boot/reconnect
         while True:
             dispatcher.drain()
             now = time.time()
@@ -1306,8 +1321,12 @@ def run_daemon() -> None:
             if now >= next_reconcile:
                 dispatcher.reconcile()
                 next_reconcile = now + RECONCILE_SEC
+            if now >= next_pr_watch:
+                dispatcher.pr_watch()
+                next_pr_watch = now + PR_WATCH_SEC
             try:
-                msg = q.get(timeout=max(0.1, min(1.0, min(next_beat, next_reconcile) - time.time())))
+                next_wakeup = min(next_beat, next_reconcile, next_pr_watch)
+                msg = q.get(timeout=max(0.1, min(1.0, next_wakeup - time.time())))
             except queue.Empty:
                 continue
             if msg is None:
@@ -1354,7 +1373,12 @@ def board(store: Store) -> dict[str, Any]:
             seen_terminals.add(term_id)
         resume = RESUME.get(task["agent"] or "")
         tasks.append({**task, "resumable": bool(resume and task["conversation"])})
-    return {"tasks": tasks, "health": health(store)}
+    return {
+        "tasks": tasks,
+        "health": health(store),
+        "pr_watches": list_pr_watches(store),
+        "pr_watch_enabled": is_pr_watch_enabled(store),
+    }
 
 
 def wake(store: Store, task_id: str, focus: bool) -> dict[str, Any]:
@@ -1417,6 +1441,7 @@ def status_report(store: Store, repo: Path = HERDR_REPO) -> dict[str, Any]:
         "reconcile_status": store.get_meta("reconcile_status"),
         "open_tasks": len(store.open()),
         "worktrees": wt_summary,
+        "pr_watch": pr_watch_status(store),
     }
 
 
@@ -1450,6 +1475,35 @@ def main(argv: list[str] | None = None) -> None:
     p_rec.add_argument("--no-push", action="store_true", help="Commit/merge locally without pushing to origin")
     p_rec.add_argument("--quiet", action="store_true", help="Suppress JSON stdout (keep log lines)")
 
+    p_pr = sub.add_parser("pr-watch", help="Watch open PR CI & reviews tied to live Herdr agent sessions")
+    pr_sub = p_pr.add_subparsers(dest="pr_cmd")
+    p_pr_run = pr_sub.add_parser("run", help="Run one PR discovery & CI check pass")
+    p_pr_run.add_argument("--dry-run", action="store_true", help="Inspect PRs and print planned messages without sending")
+    p_pr_run.add_argument("--force", action="store_true", help="Ignore deduplication/cooldown and notify if actionable")
+    p_pr_run.add_argument("--pr", default=None, help="Restrict to a single PR (number or owner/repo#number)")
+    p_pr_run.add_argument("--terminal", default=None, help="Restrict to a single live terminal address")
+    p_pr_run.add_argument("--no-reviews", action="store_true", help="Only watch CI checks and merge conflicts (skip review threads)")
+    p_pr_run.add_argument("--watch-drafts", action="store_true", help="Also auto-notify on draft PRs")
+    p_pr_run.add_argument("--quiet", action="store_true", help="Suppress JSON stdout (keep log lines)")
+
+    p_pr_st = pr_sub.add_parser("status", help="Show tracked PR watches and settings")
+    p_pr_st.add_argument("--all", action="store_true", help="Include closed/merged PRs")
+
+    p_pr_pause = pr_sub.add_parser("pause", help="Pause auto-notifications for a PR")
+    p_pr_pause.add_argument("pr", help="PR number or owner/repo#number")
+
+    p_pr_resume = pr_sub.add_parser("resume", help="Resume auto-notifications for a PR")
+    p_pr_resume.add_argument("pr", help="PR number or owner/repo#number")
+
+    p_pr_reset = pr_sub.add_parser("reset", help="Reset dedup & round counters for a PR")
+    p_pr_reset.add_argument("pr", help="PR number or owner/repo#number")
+
+    pr_sub.add_parser("enable", help="Enable automatic PR CI watching globally")
+    pr_sub.add_parser("disable", help="Pause automatic PR CI watching globally")
+
+    p_pr_rev = pr_sub.add_parser("reviews", help="Toggle watching Bugbot/Talos/review threads globally")
+    p_pr_rev.add_argument("mode", choices=["on", "off"])
+
     args = p.parse_args(argv)
     store = Store()
     if args.cmd == "daemon":
@@ -1479,6 +1533,49 @@ def main(argv: list[str] | None = None) -> None:
         )
         if not args.quiet:
             print(json.dumps(out, indent=2))
+    elif args.cmd == "pr-watch":
+        pr_cmd = args.pr_cmd or "status"
+        if pr_cmd == "run":
+            out = action_pr_watch(
+                store,
+                dry_run=args.dry_run,
+                force=args.force,
+                pr_filter=args.pr,
+                terminal_filter=args.terminal,
+                watch_reviews=False if args.no_reviews else None,
+                watch_drafts=args.watch_drafts,
+                list_terminals=hc_ls,
+                lookup_terminal=hc_get,
+                sender=hc_send,
+            )
+            if not args.quiet:
+                print(json.dumps(out, indent=2))
+        elif pr_cmd == "status":
+            print(json.dumps(pr_watch_status(store, include_closed=getattr(args, "all", False)), indent=2))
+        elif pr_cmd == "pause":
+            try:
+                print(json.dumps(set_pr_watch_paused(store, args.pr, True)))
+            except ValueError as e:
+                raise SystemExit(str(e))
+        elif pr_cmd == "resume":
+            try:
+                print(json.dumps(set_pr_watch_paused(store, args.pr, False)))
+            except ValueError as e:
+                raise SystemExit(str(e))
+        elif pr_cmd == "reset":
+            try:
+                print(json.dumps(reset_pr_watch(store, args.pr)))
+            except ValueError as e:
+                raise SystemExit(str(e))
+        elif pr_cmd == "enable":
+            store.set_meta("pr_watch_enabled", "1")
+            print(json.dumps({"enabled": True}))
+        elif pr_cmd == "disable":
+            store.set_meta("pr_watch_enabled", "0")
+            print(json.dumps({"enabled": False}))
+        elif pr_cmd == "reviews":
+            store.set_meta("pr_watch_reviews", "1" if args.mode == "on" else "0")
+            print(json.dumps({"watch_reviews": args.mode == "on"}))
 
 
 if __name__ == "__main__":

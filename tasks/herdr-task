@@ -1,5 +1,5 @@
 #!/opt/homebrew/bin/python3
-"""Herdr's task daemon & reconciler: `herdr-task daemon | board-data | status | wake | unblock | verify | reconcile`."""
+"""Herdr's task daemon & reconciler: `herdr-task daemon | board-data | status | wake | unblock | verify | reconcile | pr-watch`."""
 
 import sys
 from pathlib import Path

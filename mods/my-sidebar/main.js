@@ -4,13 +4,12 @@
 // Click to switch, right-click for its menu, drag to reorder. The sort (my-agents' menu,
 // `agents.sort`) orders the spaces: as arranged, most urgent agent first, or last updated.
 // Pinned spaces and pinned agents leave their place for a Pinned card at the top.
-// Agent sessions as tasks (`tasks/herdr-task board-data`): under an agent that needs Anil, why;
-// at the bottom, what finished today, to jump to or reopen.
+// Agent sessions as tasks (`tasks/herdr-task board-data`): under an agent that needs Anil, why.
 // Spaces and git come from spaces-pr, agent rows from my-agents.
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { spaces, machines, panes, agents, terminals, focused, setAgentOrder, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout, home, appHome, checking, notify } from "herdr";
+import { spaces, machines, panes, agents, terminals, focused, setAgentOrder, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout, home, appHome, checking } from "herdr";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -152,7 +151,6 @@ function agentIcon(p, size, color) {
 
 const TASKS_MS = 5000;
 const SERVERS_MS = 5000;
-const STAGE = { working: "work", blocked: "work", done: "done" };
 
 export default class Spaces extends View {
   init(_props, cx) {
@@ -188,10 +186,10 @@ export default class Spaces extends View {
     this.hovered = null; // the agent row under the pointer: it shows the pin and end buttons
     this.loose = new Set(); // pinned agents of unpinned spaces: drawn in the Pinned card, not under their space
     this.tasks = [];
+    this.prWatches = [];
+    this.prWatchEnabled = true;
     this.health = null;
     this.tasksError = null;
-    this.open = new Set(); // task lists opened: "done"
-    this.waking = new Set();
     this.tasksShown = "";
     this.servers = {}; // terminal address -> [{ port, name, pid, ports }]
     this.serversShown = "";
@@ -712,6 +710,53 @@ export default class Spaces extends View {
       .child(label);
   }
 
+  prWatchBadge(t, address, cx) {
+    const w = this.prWatches.find((x) => x.terminal === address && x.state !== "closed");
+    if (!w) return null;
+    const style = {
+      green: { mark: "✓", color: t.ansi2 },
+      pending: { mark: "…", color: t.working },
+      watching: { mark: "…", color: t.dim },
+      notified: { mark: "↻", color: t.accent },
+      action_needed: { mark: "!", color: t.blocked },
+      escalated: { mark: "!", color: t.blocked },
+      paused: { mark: "⏸", color: t.dim },
+    }[w.state] ?? { mark: "·", color: t.dim };
+    const off = !this.prWatchEnabled || w.paused;
+    const color = off ? t.dim : style.color;
+    const tip = `PR #${w.number} (${w.state}${w.total_rounds ? ` · round ${w.total_rounds}` : ""}): ${w.summary || w.title}\nClick to open PR · Right-click to ${w.paused ? "resume" : "pause"} watcher`;
+    return h_flex()
+      .id(`prw-${address}-${w.number}`)
+      .flex_none()
+      .h(18)
+      .px(5)
+      .gap(3)
+      .rounded(5)
+      .bg(color + "1f")
+      .items_center()
+      .text_size(10.5)
+      .font_medium()
+      .text_color(color)
+      .cursor_pointer()
+      .hover((s) => s.bg(color + "33"))
+      .tooltip(tip)
+      .on_mouse_down("left", (_e, c) => c.stop_propagation())
+      .on_mouse_down("right", (_e, c) => {
+        c.stop_propagation();
+        const action = w.paused ? "resume" : "pause";
+        c.spawn(async (inner) => {
+          await exec(this.herdrTask, ["pr-watch", action, w.pr_key], { timeout: 15000 }).catch(() => {});
+          this.refreshTasks(inner);
+        });
+      })
+      .on_click((_e, c) => {
+        c.stop_propagation();
+        if (w.url) exec("open", [w.url]).catch(() => {});
+      })
+      .child(`#${w.number}`)
+      .child(off ? "⏸" : style.mark);
+  }
+
   // A pinned agent's space, in the Pinned card: its color and name.
   spaceTag(t, id) {
     const s = spaces().find((x) => x.id === id);
@@ -729,6 +774,7 @@ export default class Spaces extends View {
       const kids = trees.get(a.address);
       const open = !this.foldedAgents.has(a.address);
       const sv = this.serversFor(a.address, kids, !open);
+      const pw = this.prWatchBadge(t, a.address);
       const toggle = (_e, cx) => {
         cx.stop_propagation();
         open ? this.foldedAgents.add(a.address) : this.foldedAgents.delete(a.address);
@@ -785,6 +831,7 @@ export default class Spaces extends View {
         .when(tag, (el) => el.child(this.spaceTag(t, a.space)))
         .when(Boolean(machine), (el) => el.child(div().flex_none().text_size(10).text_color(t.dim).child(machine)))
         .when(sv.length > 0, (el) => el.child(this.serverBadge(t, a.address, sv)))
+        .when(Boolean(pw), (el) => el.child(pw))
         .when(kids.length > 0, (el) => el.child(fold))
         .when(this.hovered === a.address, (el) => el.child(pin).child(kill))
         .when(this.hovered !== a.address && Boolean(a.pinned), (el) => el.child(svg("mods/workspace-chrome/pin.svg").size(11).flex_none().text_color(t.dim)))
@@ -844,6 +891,8 @@ export default class Spaces extends View {
         if (r.code !== 0) throw new Error(r.stderr.trim() || `herdr-task exited ${r.code}`);
         const data = JSON.parse(r.stdout);
         this.tasks = data.tasks ?? [];
+        this.prWatches = data.pr_watches ?? [];
+        this.prWatchEnabled = data.pr_watch_enabled ?? true;
         this.health = data.health ?? null;
         this.tasksError = null;
       } catch (e) {
@@ -851,82 +900,16 @@ export default class Spaces extends View {
       } finally {
         this.loadingTasks = false;
         // Redraw only when what is shown changed; the minute keeps the ages current.
-        const shown = JSON.stringify([this.tasks, this.daemonText(), Math.floor(Date.now() / 60000)]);
+        const shown = JSON.stringify([this.tasks, this.prWatches, this.prWatchEnabled, this.daemonText(), Math.floor(Date.now() / 60000)]);
         if (shown !== this.tasksShown) { this.tasksShown = shown; cx.notify(); }
       }
     });
-  }
-
-  // Go to the task's terminal, or reopen its conversation in a new tab once the terminal is gone.
-  openTask(task, cx) {
-    if (task.terminal && terminals().some((x) => x.address === task.terminal && x.state === "live")) {
-      run("pane.focus", { terminal: task.terminal });
-      return;
-    }
-    if (!task.resumable || this.waking.has(task.id)) return;
-    this.waking.add(task.id);
-    cx.spawn(async (cx) => {
-      try {
-        const r = await exec(this.herdrTask, ["wake", task.id, "--focus"], { timeout: 60000 });
-        if (r.code !== 0) throw new Error(r.stderr.trim() || `herdr-task exited ${r.code}`);
-      } catch (e) {
-        notify({ title: "Could not wake task", body: String(e?.message ?? e), level: "error" });
-      } finally {
-        this.waking.delete(task.id);
-        this.refreshTasks(cx);
-      }
-    });
-  }
-
-  // Tasks finished today (not waiting on Anil), newest first.
-  doneToday() {
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    return this.tasks.filter((x) => !x.needs_you && x.status === "done" && (x.done_at ?? 0) >= today.getTime())
-      .sort((a, b) => (b.done_at ?? 0) - (a.done_at ?? 0));
   }
 
   daemonText() {
     if (this.tasksError) return `Could not read tasks: ${this.tasksError}`;
     if (!this.health) return "Loading";
     return this.health.summary;
-  }
-
-  // Two lines: the title, its space and age, then what it needs or is doing and its stage.
-  taskRow(task, t, titles, live) {
-    const opens = live.has(task.terminal) || task.resumable;
-    const color = task.needs_you ? t.blocked : task.status === "done" ? t.done
-      : task.status === "working" ? t.working : t.idle;
-    const doing = task.needs_you || (task.status === "working" && titles.get(task.terminal)) || task.note || task.agent || "";
-    const when = task.status === "done" ? task.done_at : task.updated_at;
-    const sv = task.terminal ? (this.servers[task.terminal] ?? []) : [];
-    return v_flex().id(`task-${task.id}`).flex_none().gap(2).px(8).py(6).rounded(8)
-      .when(opens, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.openTask(task, cx)))
-      .child(h_flex().gap(8).items_center()
-        .child(div().size(8).rounded(4).flex_none().bg(color ?? t.dim))
-        .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).when(Boolean(task.needs_you), (el) => el.font_semibold()).child(task.title))
-        .when(sv.length > 0, (el) => el.child(this.serverBadge(t, `task-${task.id}`, sv)))
-        .when(Boolean(task.space), (el) => el.child(this.spaceTag(t, task.space)))
-        .child(div().flex_none().text_size(11).text_color(t.dim).child(when ? age(when) : "")))
-      .child(h_flex().gap(8).items_center().pl(16).text_size(11.5)
-        .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(doing))
-        .child(div().flex_none().text_color(t.dim).child(STAGE[task.status] ?? task.status)));
-  }
-
-  // Done today, at the bottom of the list: a count, opened by a click.
-  doneRows(t) {
-    const tasks = this.doneToday();
-    if (!tasks.length) return [];
-    const on = this.open.has("done");
-    const titles = new Map(panes().filter((p) => p.terminal).map((p) => [p.terminal, p.title]));
-    const live = new Set(terminals().filter((x) => x.state === "live").map((x) => x.address));
-    return [h_flex().id("act-done").flex_none().h(28).mt(6).px(8).gap(6).items_center().rounded(8).text_size(12).text_color(t.dim)
-      .cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
-      .on_click((_e, cx) => { on ? this.open.delete("done") : this.open.add("done"); cx.notify(); })
-      .child(div().size(7).rounded(4).flex_none().bg(t.done ?? t.dim))
-      .child(div().flex_1().child("Done today")).child(div().child(String(tasks.length)))
-      .child(svg(`mods/workspace-chrome/chevron-${on ? "down" : "right"}.svg`).size(11).flex_none()),
-    ...(on ? tasks.map((x) => this.taskRow(x, t, titles, live)) : [])];
   }
 
   // The rows, under a header per machine once one isn't this computer.
@@ -1260,8 +1243,7 @@ export default class Spaces extends View {
         .when(!collapsed && (this.older > 0), el => el.child(h_flex().id("space-older").flex_none().h(28).px(8).rounded(8).items_center().text_size(12).text_color(t.dim)
           .cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
           .on_click((_e, cx) => { this.showOlder = !this.showOlder; cx.notify(); })
-          .child(this.showOlder ? "Hide older spaces" : `Show ${this.older} older ${this.older === 1 ? "space" : "spaces"}`)))
-        .when(!collapsed, el => el.children(this.doneRows(t))))
+          .child(this.showOlder ? "Hide older spaces" : `Show ${this.older} older ${this.older === 1 ? "space" : "spaces"}`))))
       // The task backend, only when it can't be read or reports a problem.
       .when(!collapsed && Boolean(this.tasksError || this.health?.ok === false), el => el.child(h_flex().flex_none().h(30).px(16).gap(6).items_center()
         .child(div().size(6).rounded(3).flex_none().bg(t.blocked))

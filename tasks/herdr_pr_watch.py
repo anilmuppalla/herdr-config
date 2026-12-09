@@ -1,0 +1,1432 @@
+"""PR CI & review watcher for Herdr's task daemon.
+
+Discovers open GitHub PRs associated with live local Herdr agent sessions (by worktree
+branch -> open PR), inspects CI checks, mergeability, and unresolved review threads
+(Bugbot, Talos, human reviewers), and sends concise, actionable fix instructions to the
+owning agent session via `hc send` with SHA/failure deduplication until CI is green.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import fcntl
+import hashlib
+import json
+import os
+import re
+import subprocess
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+from herdr_git import find_bin, git
+
+PR_WATCH_SEC = 45
+MIN_NOTIFY_COOLDOWN_SEC = 120
+MAX_ROUNDS_PER_SHA = 2
+MAX_TOTAL_ROUNDS = 12
+PENDING_WAIT_FOR_REVIEWS_SEC = 300
+MAX_FAILED_LOG_JOBS = 3
+MAX_JOB_LOG_CHARS = 2200
+MAX_MESSAGE_CHARS = 10_000
+
+DEFAULT_SKIP_BRANCHES = {"main", "master", "develop", "HEAD", "(detached)"}
+SHELLS = {"zsh", "bash", "sh", "fish", "dash", "ksh", "tcsh", "csh", "pwsh"}
+FAILING_CONCLUSIONS = {"FAILURE", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"}
+PASSING_CONCLUSIONS = {"SUCCESS", "NEUTRAL", "SKIPPED"}
+CANCELLED_CONCLUSIONS = {"CANCELLED", "STALE"}
+FAILING_STATES = {"FAILURE", "ERROR"}
+PENDING_STATES = {"PENDING", "EXPECTED"}
+PASSING_STATES = {"SUCCESS"}
+IGNORED_REVIEW_AUTHORS = {"vercel", "linear-code", "codecov", "dependabot", "renovate"}
+PREVIEW_CHECK_RE = re.compile(r"\b(vercel|netlify|chromatic|storybook|preview)\b", re.IGNORECASE)
+GITHUB_REMOTE_RE = re.compile(
+    r"(?:git@github\.com:|https?://(?:[^@]+@)?github\.com/|ssh://git@github\.com/)([\w.-]+)/([\w.-]+?)(?:\.git)?/?$"
+)
+ACTIONS_URL_RE = re.compile(r"/actions/runs/(\d+)/job/(\d+)")
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+TIMESTAMP_PREFIX_RE = re.compile(r"^(?:[^\t]+\t){0,2}\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s*")
+
+PR_WATCH_SCHEMA = """
+create table if not exists pr_watches (
+  pr_key text primary key,
+  repo text not null,
+  number integer not null,
+  url text not null,
+  title text not null,
+  branch text not null,
+  base_branch text,
+  worktree text,
+  terminal text,
+  head_sha text,
+  state text not null,
+  is_draft integer default 0,
+  mergeable text,
+  merge_state text,
+  checks_summary text,
+  review_summary text,
+  last_issue_fingerprint text,
+  last_notified_sha text,
+  last_notified_fingerprint text,
+  last_notified_at integer,
+  notify_rounds integer default 0,
+  total_rounds integer default 0,
+  green_notified_sha text,
+  last_error text,
+  summary text,
+  paused integer default 0,
+  watch_reviews integer default 1,
+  created_at integer not null,
+  updated_at integer not null,
+  last_checked_at integer
+);
+create index if not exists pr_watches_terminal on pr_watches(terminal);
+create index if not exists pr_watches_state on pr_watches(state);
+"""
+
+PR_DETAILS_QUERY = """
+query($owner:String!, $repo:String!, $num:Int!) {
+  repository(owner:$owner, name:$repo) {
+    pullRequest(number:$num) {
+      number
+      title
+      url
+      state
+      isDraft
+      headRefName
+      headRefOid
+      baseRefName
+      mergeable
+      mergeStateStatus
+      reviewDecision
+      author { login }
+      commits(last: 1) {
+        nodes {
+          commit {
+            oid
+            committedDate
+            statusCheckRollup {
+              state
+              contexts(first: 100) {
+                nodes {
+                  ... on CheckRun {
+                    __typename
+                    databaseId
+                    name
+                    status
+                    conclusion
+                    detailsUrl
+                    title
+                    summary
+                    checkSuite {
+                      workflowRun {
+                        databaseId
+                        workflow { name }
+                      }
+                    }
+                  }
+                  ... on StatusContext {
+                    __typename
+                    context
+                    state
+                    description
+                    targetUrl
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      reviews(last: 30) {
+        nodes {
+          id
+          state
+          body
+          submittedAt
+          author { login }
+          commit { oid }
+        }
+      }
+      reviewThreads(first: 50) {
+        nodes {
+          id
+          isResolved
+          isOutdated
+          path
+          line
+          originalLine
+          comments(first: 10) {
+            nodes {
+              id
+              body
+              createdAt
+              author { login }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+"""
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def _log(msg: str) -> None:
+    print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} [herdr-pr-watch] {msg}", flush=True)
+
+
+def init_pr_watch_schema(db: Any) -> None:
+    db.executescript(PR_WATCH_SCHEMA)
+    db.commit()
+
+
+def parse_github_repo(remote_url: str | None) -> str | None:
+    """Extract `owner/repo` from a GitHub git remote URL."""
+    if not remote_url:
+        return None
+    m = GITHUB_REMOTE_RE.search(remote_url.strip())
+    if not m:
+        return None
+    return f"{m.group(1)}/{m.group(2)}"
+
+
+def _terminal_agent_and_state(t: dict[str, Any]) -> tuple[str | None, str | None]:
+    st = t.get("status")
+    if isinstance(st, dict):
+        return st.get("app"), st.get("state")
+    return t.get("agent"), st
+
+
+def _is_local_agent(t: dict[str, Any]) -> bool:
+    addr = t.get("address") or ""
+    if not addr or "/" in addr:
+        return False
+    if t.get("state", "live") != "live" or t.get("parent"):
+        return False
+    app, _ = _terminal_agent_and_state(t)
+    return bool(app and str(app).lower() not in SHELLS)
+
+
+def _terminal_folder(t: dict[str, Any], task: dict[str, Any] | None = None) -> str | None:
+    fg = (t.get("foreground") or {}).get("cwd")
+    if fg and os.path.isdir(fg):
+        return fg
+    if task and task.get("folder") and os.path.isdir(task["folder"]):
+        return task["folder"]
+    cwd = t.get("cwd")
+    if cwd and os.path.isdir(cwd):
+        return cwd
+    return None
+
+
+def inspect_git_worktree(folder: str) -> dict[str, Any] | None:
+    """Inspect a local folder and return GitHub worktree metadata if on a feature branch."""
+    if not folder or not os.path.isdir(folder):
+        return None
+    top_r = git(folder, "rev-parse", "--path-format=absolute", "--show-toplevel", check=False, timeout=15)
+    if top_r.returncode != 0:
+        return None
+    top = top_r.stdout.strip()
+    if not top:
+        return None
+    br_r = git(top, "symbolic-ref", "-q", "--short", "HEAD", check=False, timeout=15)
+    if br_r.returncode != 0:
+        return None
+    branch = br_r.stdout.strip()
+    if not branch or branch in DEFAULT_SKIP_BRANCHES:
+        return None
+    remote_r = git(top, "remote", "get-url", "origin", check=False, timeout=15)
+    repo = parse_github_repo(remote_r.stdout.strip()) if remote_r.returncode == 0 else None
+    if not repo:
+        return None
+    head_r = git(top, "rev-parse", "HEAD", check=False, timeout=15)
+    head_sha = head_r.stdout.strip() if head_r.returncode == 0 else ""
+    upstream_r = git(top, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}", check=False, timeout=15)
+    upstream = upstream_r.stdout.strip() if upstream_r.returncode == 0 else ""
+    return {
+        "worktree": os.path.realpath(top),
+        "branch": branch,
+        "repo": repo,
+        "head_sha": head_sha,
+        "upstream": upstream,
+    }
+
+
+def _worktree_matches_pr(worktree: str, branch: str, local_head: str, pr_head: str, upstream: str = "") -> bool:
+    """Verify an open PR on `branch` belongs to this local worktree (not a stale unrelated branch)."""
+    if not pr_head:
+        return True
+    if local_head and local_head == pr_head:
+        return True
+    if os.path.isdir(worktree):
+        # Check if PR head is an ancestor of local HEAD or vice-versa.
+        for a, b in ((pr_head, "HEAD"), ("HEAD", pr_head)):
+            r = git(worktree, "merge-base", "--is-ancestor", a, b, check=False, timeout=10)
+            if r.returncode == 0:
+                return True
+        # Check if origin/<branch> matches PR head or shares common history.
+        ref = git(worktree, "rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{branch}", check=False, timeout=10)
+        if ref.returncode == 0 and ref.stdout.strip() == pr_head:
+            return True
+        mb = git(worktree, "merge-base", "HEAD", pr_head, check=False, timeout=10)
+        if mb.returncode == 0 and mb.stdout.strip():
+            return True
+    if upstream and upstream.endswith("/" + branch):
+        return True
+    return False
+
+
+def _local_ahead_of_pr(worktree: str, branch: str, local_head: str, pr_head: str) -> bool:
+    """True when local HEAD has unpushed commits or a local rebase ahead of `pr_head`."""
+    if not local_head or not pr_head or local_head == pr_head or not os.path.isdir(worktree):
+        return False
+    r = git(worktree, "merge-base", "--is-ancestor", pr_head, local_head, check=False, timeout=10)
+    if r.returncode == 0:
+        return True
+    # Also detect a local rebase that hasn't been force-pushed yet (origin/<branch> is still at pr_head).
+    ref = git(worktree, "rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{branch}", check=False, timeout=10)
+    if ref.returncode == 0 and ref.stdout.strip() == pr_head:
+        ahead = git(worktree, "rev-list", "--count", f"{pr_head}..HEAD", check=False, timeout=10)
+        if ahead.returncode == 0 and ahead.stdout.strip().isdigit() and int(ahead.stdout.strip()) > 0:
+            return True
+    return False
+
+
+# ---- gh CLI helpers --------------------------------------------------------------------
+
+
+def run_gh(args: list[str], *, timeout: int = 30) -> subprocess.CompletedProcess[str]:
+    exe = find_bin("gh")
+    if not exe:
+        raise RuntimeError("gh CLI not found on PATH or in /opt/homebrew/bin")
+    return subprocess.run([exe, *args], capture_output=True, text=True, timeout=timeout)
+
+
+def gh_find_open_pr(repo: str, branch: str, *, gh_fn: Callable[..., subprocess.CompletedProcess[str]] = run_gh) -> dict[str, Any] | None:
+    """Find an open PR in `repo` whose head branch is `branch`."""
+    r = gh_fn(
+        [
+            "pr",
+            "list",
+            "--repo",
+            repo,
+            "--head",
+            branch,
+            "--state",
+            "open",
+            "--limit",
+            "5",
+            "--json",
+            "number,url,title,state,isDraft,headRefName,headRefOid,baseRefName,updatedAt",
+        ],
+        timeout=25,
+    )
+    if r.returncode != 0:
+        raise RuntimeError((r.stderr or r.stdout).strip() or f"gh pr list failed for {repo}:{branch}")
+    try:
+        items = json.loads(r.stdout or "[]")
+    except ValueError as e:
+        raise RuntimeError(f"invalid JSON from gh pr list: {e}") from e
+    for item in items:
+        if item.get("headRefName") == branch and (item.get("state") or "").upper() == "OPEN":
+            return item
+    return None
+
+
+def gh_fetch_pr_details(
+    repo: str,
+    number: int,
+    *,
+    gh_fn: Callable[..., subprocess.CompletedProcess[str]] = run_gh,
+) -> dict[str, Any]:
+    """Fetch PR state, mergeability, status checks, reviews, and review threads in one GraphQL call."""
+    owner, _, name = repo.partition("/")
+    if not owner or not name:
+        raise RuntimeError(f"invalid GitHub repo: {repo!r}")
+    r = gh_fn(
+        [
+            "api",
+            "graphql",
+            "-f",
+            f"query={PR_DETAILS_QUERY}",
+            "-f",
+            f"owner={owner}",
+            "-f",
+            f"repo={name}",
+            "-F",
+            f"num={int(number)}",
+        ],
+        timeout=30,
+    )
+    if r.returncode != 0:
+        raise RuntimeError((r.stderr or r.stdout).strip() or f"gh api graphql failed for {repo}#{number}")
+    try:
+        data = json.loads(r.stdout)
+    except ValueError as e:
+        raise RuntimeError(f"invalid JSON from gh graphql: {e}") from e
+    pr = (((data.get("data") or {}).get("repository") or {}).get("pullRequest"))
+    if not pr:
+        raise RuntimeError(f"PR {repo}#{number} not found")
+    return pr
+
+
+def extract_failed_log_snippet(raw: str, max_chars: int = MAX_JOB_LOG_CHARS) -> str:
+    """Clean a GitHub Actions failed-job log and keep the most informative error lines."""
+    if not raw:
+        return ""
+    cleaned: list[str] = []
+    for line in raw.splitlines():
+        line = ANSI_RE.sub("", line).rstrip()
+        line = TIMESTAMP_PREFIX_RE.sub("", line)
+        if not line.strip():
+            continue
+        cleaned.append(line)
+    if not cleaned:
+        return ""
+    # Prefer lines matching error markers plus trailing context from the failing step.
+    err_re = re.compile(r"(##\[error\]|\berror\b|\bfailed\b|\bfailure\b|AssertionError|Traceback|SyntaxError|TypeError|FAIL\s)", re.IGNORECASE)
+    interesting = [i for i, ln in enumerate(cleaned) if err_re.search(ln)]
+    if interesting:
+        picked_idx: set[int] = set()
+        for idx in interesting[-8:]:
+            for j in range(max(0, idx - 2), min(len(cleaned), idx + 5)):
+                picked_idx.add(j)
+        # Always include the final 15 lines of the log as well.
+        for j in range(max(0, len(cleaned) - 15), len(cleaned)):
+            picked_idx.add(j)
+        lines = [cleaned[i] for i in sorted(picked_idx)]
+    else:
+        lines = cleaned[-35:]
+    text = "\n".join(lines[-45:])
+    if len(text) > max_chars:
+        text = "…\n" + text[-(max_chars - 2) :]
+    return text.strip()
+
+
+def gh_fetch_failed_job_log(
+    repo: str,
+    check: dict[str, Any],
+    *,
+    gh_fn: Callable[..., subprocess.CompletedProcess[str]] = run_gh,
+) -> str:
+    """Fetch a concise error snippet for a failing GitHub Actions CheckRun."""
+    run_id = check.get("run_id")
+    job_id = check.get("job_id")
+    url = check.get("url") or ""
+    if (not run_id or not job_id) and url:
+        m = ACTIONS_URL_RE.search(url)
+        if m:
+            run_id = run_id or m.group(1)
+            job_id = job_id or m.group(2)
+    if run_id and job_id:
+        try:
+            r = gh_fn(
+                ["run", "view", str(run_id), "--repo", repo, "--job", str(job_id), "--log-failed"],
+                timeout=20,
+            )
+            if r.returncode == 0 and r.stdout.strip():
+                return extract_failed_log_snippet(r.stdout)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    # Fallback to CheckRun title / summary / description already in GraphQL payload.
+    parts = [p.strip() for p in (check.get("title"), check.get("summary"), check.get("description")) if p and p.strip()]
+    if parts:
+        return "\n".join(parts)[:1200]
+    return ""
+
+
+# ---- evaluation & formatting -----------------------------------------------------------
+
+
+def clean_review_body(body: str, max_chars: int = 550) -> str:
+    """Strip HTML badges, comments, button bars, and bot footers from a review comment."""
+    text = body or ""
+    text = re.sub(r"<!--[\s\S]*?-->", "", text)
+    text = re.sub(r"<div\b[^>]*>[\s\S]*?</div>", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"<picture\b[^>]*>[\s\S]*?</picture>", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"<details\b[^>]*>[\s\S]*?</details>", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"<sup\b[^>]*>[\s\S]*?</sup>", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"<sub\b[^>]*>[\s\S]*?</sub>", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"<img\b[^>]*>", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"<[^>]+>", "", text)
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    compact = " — ".join(lines) if len(lines) <= 3 else "\n".join(lines)
+    compact = re.sub(r"[ \t]{2,}", " ", compact).strip()
+    if len(compact) > max_chars:
+        compact = compact[: max_chars - 1].rstrip() + "…"
+    return compact
+
+
+def parse_pr_evaluation(pr: dict[str, Any], *, watch_reviews: bool = True) -> dict[str, Any]:
+    """Classify checks, merge conflicts, and unresolved review findings from a GraphQL PR payload."""
+    pr_state = (pr.get("state") or "OPEN").upper()
+    is_draft = bool(pr.get("isDraft"))
+    head_sha = pr.get("headRefOid") or ""
+    pr_author = ((pr.get("author") or {}).get("login") or "").lower()
+    mergeable = (pr.get("mergeable") or "UNKNOWN").upper()
+    merge_state = (pr.get("mergeStateStatus") or "UNKNOWN").upper()
+    has_conflict = mergeable == "CONFLICTING" or merge_state == "DIRTY"
+    mergeable_unknown = mergeable == "UNKNOWN"
+
+    # Extract latest commit's statusCheckRollup contexts.
+    commit_nodes = ((pr.get("commits") or {}).get("nodes") or [])
+    commit_obj = (commit_nodes[-1].get("commit") if commit_nodes else None) or {}
+    if not head_sha:
+        head_sha = commit_obj.get("oid") or ""
+    rollup = commit_obj.get("statusCheckRollup") or {}
+    raw_contexts = ((rollup.get("contexts") or {}).get("nodes") or [])
+
+    # Deduplicate re-run checks by name, preferring latest databaseId / non-stale entry.
+    deduped: dict[str, dict[str, Any]] = {}
+    for idx, node in enumerate(raw_contexts):
+        if not isinstance(node, dict):
+            continue
+        typename = node.get("__typename")
+        if typename == "CheckRun":
+            wf = (((node.get("checkSuite") or {}).get("workflowRun") or {}).get("workflow") or {}).get("name") or ""
+            name = node.get("name") or "check"
+            key = f"cr:{wf}:{name}"
+            db_id = int(node.get("databaseId") or idx)
+            prev = deduped.get(key)
+            if prev is not None and db_id < prev["_order"]:
+                continue
+            status = (node.get("status") or "").upper()
+            conclusion = (node.get("conclusion") or "").upper()
+            if status != "COMPLETED":
+                bucket = "pending"
+            elif conclusion in FAILING_CONCLUSIONS:
+                bucket = "failed"
+            elif conclusion in PASSING_CONCLUSIONS:
+                bucket = "passed"
+            elif conclusion in CANCELLED_CONCLUSIONS:
+                bucket = "cancelled"
+            else:
+                bucket = "pending"
+            run_id = (((node.get("checkSuite") or {}).get("workflowRun") or {}).get("databaseId"))
+            deduped[key] = {
+                "_order": db_id,
+                "kind": "CheckRun",
+                "name": f"{wf} / {name}" if wf and wf != name else name,
+                "short_name": name,
+                "bucket": bucket,
+                "status": status,
+                "conclusion": conclusion or status,
+                "url": node.get("detailsUrl") or "",
+                "title": node.get("title") or "",
+                "summary": node.get("summary") or "",
+                "description": "",
+                "run_id": run_id,
+                "job_id": node.get("databaseId"),
+                "is_preview": bool(PREVIEW_CHECK_RE.search(name)),
+            }
+        elif typename == "StatusContext":
+            ctx_name = node.get("context") or "status"
+            key = f"sc:{ctx_name}"
+            st = (node.get("state") or "").upper()
+            if st in PENDING_STATES:
+                bucket = "pending"
+            elif st in FAILING_STATES:
+                bucket = "failed"
+            elif st in PASSING_STATES:
+                bucket = "passed"
+            else:
+                bucket = "pending"
+            deduped[key] = {
+                "_order": idx,
+                "kind": "StatusContext",
+                "name": ctx_name,
+                "short_name": ctx_name,
+                "bucket": bucket,
+                "status": st,
+                "conclusion": st,
+                "url": node.get("targetUrl") or "",
+                "title": "",
+                "summary": "",
+                "description": node.get("description") or "",
+                "run_id": None,
+                "job_id": None,
+                "is_preview": bool(PREVIEW_CHECK_RE.search(ctx_name)),
+            }
+
+    checks = list(deduped.values())
+    failed_checks = sorted((c for c in checks if c["bucket"] == "failed"), key=lambda c: c["name"])
+    pending_checks = sorted((c for c in checks if c["bucket"] == "pending"), key=lambda c: c["name"])
+    passed_checks = sorted((c for c in checks if c["bucket"] == "passed"), key=lambda c: c["name"])
+    cancelled_checks = sorted((c for c in checks if c["bucket"] == "cancelled"), key=lambda c: c["name"])
+    non_preview_pending = [c for c in pending_checks if not c["is_preview"]]
+
+    # Unresolved, non-outdated review threads where the PR author hasn't already had the last word.
+    all_unresolved = 0
+    actionable_threads: list[dict[str, Any]] = []
+    for thread in ((pr.get("reviewThreads") or {}).get("nodes") or []):
+        if not isinstance(thread, dict):
+            continue
+        if thread.get("isResolved") or thread.get("isOutdated"):
+            continue
+        comments = ((thread.get("comments") or {}).get("nodes") or [])
+        if not comments:
+            continue
+        all_unresolved += 1
+        first = comments[0]
+        last = comments[-1]
+        first_author = ((first.get("author") or {}).get("login") or "reviewer")
+        last_author = ((last.get("author") or {}).get("login") or "reviewer")
+        if first_author.lower() in IGNORED_REVIEW_AUTHORS:
+            continue
+        # If the PR author already replied last, wait for the reviewer instead of nagging.
+        if pr_author and last_author.lower() == pr_author:
+            continue
+        cleaned = clean_review_body(first.get("body") or "")
+        if not cleaned:
+            continue
+        actionable_threads.append(
+            {
+                "id": thread.get("id") or "",
+                "path": thread.get("path") or "",
+                "line": thread.get("line") or thread.get("originalLine"),
+                "author": first_author,
+                "body": cleaned,
+                "last_comment_id": last.get("id") or "",
+                "created_at": first.get("createdAt") or "",
+            }
+        )
+
+    # Latest formal review per author -> catch CHANGES_REQUESTED.
+    latest_review_by_author: dict[str, dict[str, Any]] = {}
+    for rev in ((pr.get("reviews") or {}).get("nodes") or []):
+        if not isinstance(rev, dict):
+            continue
+        st = (rev.get("state") or "").upper()
+        author = ((rev.get("author") or {}).get("login") or "")
+        if not author or author.lower() == pr_author or author.lower() in IGNORED_REVIEW_AUTHORS:
+            continue
+        if st in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+            latest_review_by_author[author.lower()] = rev
+
+    changes_requested: list[dict[str, Any]] = []
+    for rev in latest_review_by_author.values():
+        if (rev.get("state") or "").upper() == "CHANGES_REQUESTED":
+            changes_requested.append(
+                {
+                    "id": rev.get("id") or "",
+                    "author": ((rev.get("author") or {}).get("login") or "reviewer"),
+                    "body": clean_review_body(rev.get("body") or ""),
+                    "submitted_at": rev.get("submittedAt") or "",
+                }
+            )
+
+    active_threads = actionable_threads if watch_reviews else []
+    active_cr = changes_requested if watch_reviews else []
+
+    # Guard against declaring green in the first 90s after a push before GitHub registers CheckRuns.
+    checks_starting = False
+    if not checks:
+        committed_raw = commit_obj.get("committedDate") or ""
+        if committed_raw:
+            try:
+                committed_dt = datetime.fromisoformat(committed_raw.replace("Z", "+00:00"))
+                age_sec = (datetime.now(timezone.utc) - committed_dt).total_seconds()
+                if age_sec < 90:
+                    checks_starting = True
+            except ValueError:
+                pass
+
+    has_actionable = bool(has_conflict or failed_checks or active_threads or active_cr)
+    is_green = (
+        pr_state == "OPEN"
+        and not has_conflict
+        and not mergeable_unknown
+        and not checks_starting
+        and not failed_checks
+        and not pending_checks
+        and not cancelled_checks
+        and not active_threads
+        and not active_cr
+    )
+
+    # Deterministic fingerprint of exact SHA + failing checks + conflict + unresolved review items.
+    fp_payload = {
+        "sha": head_sha,
+        "conflict": has_conflict,
+        "failed": sorted(f"{c['name']}:{c['conclusion']}" for c in failed_checks),
+        "threads": sorted(f"{t['id']}:{t['last_comment_id']}" for t in active_threads),
+        "changes_requested": sorted(r["id"] for r in active_cr),
+    }
+    issue_fingerprint = (
+        hashlib.sha256(json.dumps(fp_payload, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+        if has_actionable
+        else ""
+    )
+
+    checks_summary = {
+        "total": len(checks),
+        "passed": len(passed_checks),
+        "failed": len(failed_checks),
+        "pending": len(pending_checks),
+        "cancelled": len(cancelled_checks),
+        "failed_names": [c["short_name"] for c in failed_checks[:10]],
+        "pending_names": [c["short_name"] for c in pending_checks[:10]],
+    }
+    review_summary = {
+        "unresolved_threads": all_unresolved,
+        "actionable_threads": len(actionable_threads),
+        "changes_requested": len(changes_requested),
+        "authors": sorted({t["author"] for t in actionable_threads} | {r["author"] for r in changes_requested}),
+    }
+
+    return {
+        "pr_state": pr_state,
+        "is_draft": is_draft,
+        "title": pr.get("title") or "",
+        "url": pr.get("url") or "",
+        "branch": pr.get("headRefName") or "",
+        "base_branch": pr.get("baseRefName") or "main",
+        "head_sha": head_sha,
+        "mergeable": mergeable,
+        "merge_state": merge_state,
+        "has_conflict": has_conflict,
+        "mergeable_unknown": mergeable_unknown,
+        "checks_starting": checks_starting,
+        "failed_checks": failed_checks,
+        "pending_checks": pending_checks,
+        "non_preview_pending": non_preview_pending,
+        "passed_checks": passed_checks,
+        "cancelled_checks": cancelled_checks,
+        "actionable_threads": active_threads,
+        "changes_requested": active_cr,
+        "has_actionable": has_actionable,
+        "is_green": is_green,
+        "issue_fingerprint": issue_fingerprint,
+        "checks_summary": checks_summary,
+        "review_summary": review_summary,
+    }
+
+
+def summarize_issues(ev: dict[str, Any]) -> str:
+    """Concise 1-line status string for CLI and sidebar UI."""
+    parts: list[str] = []
+    if ev["has_conflict"]:
+        parts.append("Merge conflict")
+    n_fail = len(ev["failed_checks"])
+    if n_fail:
+        names = ", ".join(c["short_name"] for c in ev["failed_checks"][:2])
+        extra = f" +{n_fail - 2}" if n_fail > 2 else ""
+        parts.append(f"{n_fail} CI failing ({names}{extra})")
+    n_threads = len(ev["actionable_threads"])
+    if n_threads:
+        parts.append(f"{n_threads} review {'finding' if n_threads == 1 else 'findings'}")
+    n_cr = len(ev["changes_requested"])
+    if n_cr:
+        parts.append(f"{n_cr} changes requested")
+    if parts:
+        return " · ".join(parts)
+    n_pend = len(ev["pending_checks"])
+    if n_pend:
+        return f"{n_pend} {'check' if n_pend == 1 else 'checks'} pending"
+    if ev["mergeable_unknown"]:
+        return "Checking mergeability…"
+    if ev.get("checks_starting"):
+        return "Waiting for CI to start…"
+    if ev["is_green"]:
+        n_pass = len(ev["passed_checks"])
+        return f"Green ({n_pass} checks passed)" if n_pass else "Green"
+    return "Watching"
+
+
+def build_agent_message(
+    repo: str,
+    number: int,
+    ev: dict[str, Any],
+    *,
+    job_logs: dict[str, str] | None = None,
+    round_num: int = 1,
+) -> str:
+    """Build a concise, actionable prompt to send to the owning agent via `hc send`."""
+    short_sha = (ev["head_sha"] or "")[:7] or "unknown"
+    lines: list[str] = [
+        f"[herdr-pr-watch] PR #{number} ({repo}, branch `{ev['branch']}`, commit `{short_sha}`, round {round_num}) needs attention before CI is green:",
+        f"PR URL: {ev['url']}",
+        "",
+    ]
+    section = 1
+    if ev["has_conflict"]:
+        lines.append(f"{section}. Merge conflict with `{ev['base_branch']}`:")
+        lines.append(
+            f"   - GitHub reports mergeable={ev['mergeable']} (mergeStateStatus={ev['merge_state']}). "
+            f"Fetch `origin/{ev['base_branch']}` and rebase onto (or merge) `origin/{ev['base_branch']}`, resolving conflicts cleanly."
+        )
+        lines.append("")
+        section += 1
+
+    if ev["failed_checks"]:
+        lines.append(f"{section}. Failing CI checks ({len(ev['failed_checks'])}):")
+        for c in ev["failed_checks"][:6]:
+            url_part = f" — {c['url']}" if c.get("url") else ""
+            lines.append(f"   - {c['name']} ({c['conclusion']}){url_part}")
+            snippet = (job_logs or {}).get(c["name"]) or ""
+            if snippet:
+                lines.append("     ```")
+                for ln in snippet.splitlines():
+                    lines.append(f"     {ln}")
+                lines.append("     ```")
+        if len(ev["failed_checks"]) > 6:
+            lines.append(f"   - … and {len(ev['failed_checks']) - 6} more failing checks")
+        lines.append("")
+        section += 1
+
+    if ev["changes_requested"]:
+        lines.append(f"{section}. Changes requested by reviewers ({len(ev['changes_requested'])}):")
+        for r in ev["changes_requested"][:5]:
+            body = f": {r['body']}" if r.get("body") else ""
+            lines.append(f"   - @{r['author']}{body}")
+        lines.append("")
+        section += 1
+
+    if ev["actionable_threads"]:
+        lines.append(f"{section}. Unresolved review findings ({len(ev['actionable_threads'])}):")
+        for th in ev["actionable_threads"][:8]:
+            loc = f"{th['path']}:{th['line']}" if th.get("line") else th.get("path") or "(general)"
+            lines.append(f"   - [@{th['author']}] `{loc}` — {th['body']}")
+        if len(ev["actionable_threads"]) > 8:
+            lines.append(f"   - … and {len(ev['actionable_threads']) - 8} more unresolved threads")
+        lines.append("")
+        section += 1
+
+    lines.append(
+        f"Please address the merge conflict / failing CI checks and evaluate each review finding above. "
+        f"Fix valid issues, run relevant local checks/tests, commit and push to `{ev['branch']}` "
+        f"(and reply to or resolve any review threads you fix or intentionally decline). "
+        f"I will keep watching PR #{number} on the new commit until CI is green."
+    )
+    msg = "\n".join(lines).strip()
+    if len(msg) > MAX_MESSAGE_CHARS:
+        msg = msg[: MAX_MESSAGE_CHARS - 80].rstrip() + "\n… (truncated)\nPlease fix, verify locally, and push."
+    return msg
+
+
+# ---- SQLite store helpers --------------------------------------------------------------
+
+
+def list_pr_watches(store: Any, *, include_closed: bool = False) -> list[dict[str, Any]]:
+    if include_closed:
+        rows = store.db.execute("select * from pr_watches order by updated_at desc").fetchall()
+    else:
+        rows = store.db.execute("select * from pr_watches where state != 'closed' order by updated_at desc").fetchall()
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        d = dict(r)
+        for json_col in ("checks_summary", "review_summary"):
+            if isinstance(d.get(json_col), str) and d[json_col]:
+                try:
+                    d[json_col] = json.loads(d[json_col])
+                except ValueError:
+                    pass
+        d["paused"] = bool(d.get("paused"))
+        d["is_draft"] = bool(d.get("is_draft"))
+        d["watch_reviews"] = bool(d.get("watch_reviews", 1))
+        out.append(d)
+    return out
+
+
+def get_pr_watch(store: Any, pr_key_or_num: str) -> dict[str, Any] | None:
+    key = str(pr_key_or_num).strip()
+    row = store.db.execute("select * from pr_watches where pr_key = ?", (key,)).fetchone()
+    if not row and key.lstrip("#").isdigit():
+        num = int(key.lstrip("#"))
+        row = store.db.execute(
+            "select * from pr_watches where number = ? order by updated_at desc limit 1", (num,)
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def upsert_pr_watch(store: Any, pr_key: str, **fields: Any) -> dict[str, Any]:
+    now = _now_ms()
+    existing = get_pr_watch(store, pr_key)
+    for json_col in ("checks_summary", "review_summary"):
+        if json_col in fields and not isinstance(fields[json_col], str) and fields[json_col] is not None:
+            fields[json_col] = json.dumps(fields[json_col])
+    if existing:
+        fields["updated_at"] = now
+        sets = ", ".join(f"{k} = ?" for k in fields)
+        store.db.execute(f"update pr_watches set {sets} where pr_key = ?", (*fields.values(), pr_key))
+        store.db.commit()
+        return {**existing, **fields}
+    row = {"pr_key": pr_key, "created_at": now, "updated_at": now, **fields}
+    cols = ", ".join(row)
+    store.db.execute(f"insert into pr_watches ({cols}) values ({', '.join('?' for _ in row)})", tuple(row.values()))
+    store.db.commit()
+    return row
+
+
+def is_pr_watch_enabled(store: Any) -> bool:
+    val = store.get_meta("pr_watch_enabled")
+    return val != "0"
+
+
+def is_pr_watch_reviews_enabled(store: Any) -> bool:
+    val = store.get_meta("pr_watch_reviews")
+    return val != "0"
+
+
+def set_pr_watch_paused(store: Any, pr_key_or_num: str, paused: bool) -> dict[str, Any]:
+    row = get_pr_watch(store, pr_key_or_num)
+    if not row:
+        raise ValueError(f"no watched PR matching {pr_key_or_num!r}")
+    new_state = "paused" if paused else ("watching" if row["state"] == "paused" else row["state"])
+    upsert_pr_watch(store, row["pr_key"], paused=1 if paused else 0, state=new_state)
+    return {"pr_key": row["pr_key"], "paused": paused, "state": new_state}
+
+
+def reset_pr_watch(store: Any, pr_key_or_num: str) -> dict[str, Any]:
+    row = get_pr_watch(store, pr_key_or_num)
+    if not row:
+        raise ValueError(f"no watched PR matching {pr_key_or_num!r}")
+    upsert_pr_watch(
+        store,
+        row["pr_key"],
+        last_notified_sha=None,
+        last_notified_fingerprint=None,
+        last_notified_at=None,
+        notify_rounds=0,
+        total_rounds=0,
+        green_notified_sha=None,
+        paused=0,
+        state="watching",
+        last_error=None,
+    )
+    return {"pr_key": row["pr_key"], "reset": True}
+
+
+def pr_watch_status(store: Any, *, include_closed: bool = False) -> dict[str, Any]:
+    return {
+        "enabled": is_pr_watch_enabled(store),
+        "watch_reviews": is_pr_watch_reviews_enabled(store),
+        "last_run_at": int(store.get_meta("pr_watch_last_run") or 0) or None,
+        "last_error": store.get_meta("pr_watch_last_error"),
+        "watches": list_pr_watches(store, include_closed=include_closed),
+    }
+
+
+# ---- discovery & main watcher pass -----------------------------------------------------
+
+
+def discover_session_worktrees(
+    store: Any,
+    terminals: list[dict[str, Any]],
+    *,
+    inspect_git: Callable[[str], dict[str, Any] | None] = inspect_git_worktree,
+    terminal_filter: str | None = None,
+) -> list[dict[str, Any]]:
+    """Group live local agent terminals by `(worktree, branch, repo)`."""
+    by_folder_cache: dict[str, dict[str, Any] | None] = {}
+    groups: dict[tuple[str, str], dict[str, Any]] = {}
+
+    for t in terminals:
+        if not _is_local_agent(t):
+            continue
+        addr = t["address"]
+        if terminal_filter and addr != terminal_filter:
+            continue
+        task = store.by_terminal(addr)
+        folder = _terminal_folder(t, task)
+        if not folder:
+            continue
+        if folder not in by_folder_cache:
+            by_folder_cache[folder] = inspect_git(folder)
+        wt_info = by_folder_cache[folder]
+        if not wt_info:
+            continue
+        key = (wt_info["worktree"], wt_info["branch"])
+        grp = groups.get(key)
+        if grp is None:
+            grp = {**wt_info, "terminals": []}
+            groups[key] = grp
+        app, state = _terminal_agent_and_state(t)
+        grp["terminals"].append(
+            {
+                "address": addr,
+                "agent": app,
+                "state": state,
+                "turn": int(t.get("turn") or 0),
+                "updated_at": int((task or {}).get("updated_at") or t.get("status_ms") or 0),
+                "pinned": bool((t.get("labels") or {}).get("herdr.pinned")),
+            }
+        )
+    return list(groups.values())
+
+
+def pick_owner_terminal(group: dict[str, Any], preferred_terminal: str | None = None) -> tuple[dict[str, Any] | None, str | None]:
+    """Choose the owning terminal for a worktree group; also report if any agent in it is busy."""
+    terms = group["terminals"]
+    if not terms:
+        return None, "no live agent terminal"
+    busy = [t for t in terms if t["state"] in ("working", "blocked")]
+    busy_reason = f"agent {busy[0]['address']} is {busy[0]['state']}" if busy else None
+
+    if preferred_terminal:
+        for t in terms:
+            if t["address"] == preferred_terminal:
+                return t, busy_reason
+    ranked = sorted(
+        terms,
+        key=lambda t: (
+            1 if t["pinned"] else 0,
+            1 if t["state"] in ("done", "idle") else 0,
+            1 if t["turn"] > 0 else 0,
+            t["updated_at"],
+        ),
+        reverse=True,
+    )
+    return ranked[0], busy_reason
+
+
+def _pr_matches_filter(repo: str, number: int, pr_filter: str | None) -> bool:
+    if not pr_filter:
+        return True
+    f = pr_filter.strip()
+    if f.lstrip("#").isdigit():
+        return number == int(f.lstrip("#"))
+    return f"{repo}#{number}".lower() == f.lower()
+
+
+def _lock_path_for(store: Any) -> Path | None:
+    try:
+        rows = store.db.execute("pragma database_list").fetchall()
+        for row in rows:
+            if row["name"] == "main" and row["file"]:
+                return Path(row["file"] + ".pr-watch.lock")
+    except Exception:
+        pass
+    return None
+
+
+def action_pr_watch(
+    store: Any,
+    *,
+    dry_run: bool = False,
+    force: bool = False,
+    pr_filter: str | None = None,
+    terminal_filter: str | None = None,
+    watch_reviews: bool | None = None,
+    watch_drafts: bool = False,
+    list_terminals: Callable[[], list[dict[str, Any]]],
+    lookup_terminal: Callable[[str], dict[str, Any] | None],
+    sender: Callable[[str, str], None],
+    inspect_git: Callable[[str], dict[str, Any] | None] = inspect_git_worktree,
+    find_pr_fn: Callable[[str, str], dict[str, Any] | None] = gh_find_open_pr,
+    fetch_pr_fn: Callable[[str, int], dict[str, Any]] = gh_fetch_pr_details,
+    fetch_log_fn: Callable[[str, dict[str, Any]], str] = gh_fetch_failed_job_log,
+    clock: Callable[[], int] = _now_ms,
+) -> dict[str, Any]:
+    """Run one PR discovery + CI/review check + agent notification cycle."""
+    lock_path = _lock_path_for(store)
+    lock_file = None
+    if lock_path and not dry_run:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_file = open(lock_path, "w")
+        try:
+            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            lock_file.close()
+            return {"status": "busy", "why": "another pr-watch cycle is already running", "results": []}
+
+    try:
+        return _run_pr_watch_unlocked(
+            store,
+            dry_run=dry_run,
+            force=force,
+            pr_filter=pr_filter,
+            terminal_filter=terminal_filter,
+            watch_reviews=watch_reviews,
+            watch_drafts=watch_drafts,
+            list_terminals=list_terminals,
+            lookup_terminal=lookup_terminal,
+            sender=sender,
+            inspect_git=inspect_git,
+            find_pr_fn=find_pr_fn,
+            fetch_pr_fn=fetch_pr_fn,
+            fetch_log_fn=fetch_log_fn,
+            clock=clock,
+        )
+    finally:
+        if lock_file is not None:
+            try:
+                fcntl.flock(lock_file, fcntl.LOCK_UN)
+            finally:
+                lock_file.close()
+
+
+def _run_pr_watch_unlocked(
+    store: Any,
+    *,
+    dry_run: bool,
+    force: bool,
+    pr_filter: str | None,
+    terminal_filter: str | None,
+    watch_reviews: bool | None,
+    watch_drafts: bool,
+    list_terminals: Callable[[], list[dict[str, Any]]],
+    lookup_terminal: Callable[[str], dict[str, Any] | None],
+    sender: Callable[[str, str], None],
+    inspect_git: Callable[[str], dict[str, Any] | None],
+    find_pr_fn: Callable[[str, str], dict[str, Any] | None],
+    fetch_pr_fn: Callable[[str, int], dict[str, Any]],
+    fetch_log_fn: Callable[[str, dict[str, Any]], str],
+    clock: Callable[[], int],
+) -> dict[str, Any]:
+    now = clock()
+    globally_enabled = is_pr_watch_enabled(store)
+    if not globally_enabled and not force and not dry_run:
+        return {"status": "disabled", "why": "pr-watch is globally paused", "results": []}
+
+    eff_watch_reviews = is_pr_watch_reviews_enabled(store) if watch_reviews is None else watch_reviews
+    terminals = list_terminals()
+    groups = discover_session_worktrees(store, terminals, inspect_git=inspect_git, terminal_filter=terminal_filter)
+
+    results: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    errors: list[str] = []
+
+    for grp in groups:
+        repo = grp["repo"]
+        branch = grp["branch"]
+        worktree = grp["worktree"]
+        local_head = grp["head_sha"]
+
+        try:
+            found = find_pr_fn(repo, branch)
+        except Exception as e:
+            err = f"{repo}:{branch}: {e}"
+            errors.append(err)
+            results.append({"repo": repo, "branch": branch, "action": "error", "error": str(e)})
+            continue
+
+        if not found:
+            continue
+        number = int(found["number"])
+        pr_key = f"{repo}#{number}"
+        if not _pr_matches_filter(repo, number, pr_filter):
+            continue
+        if not _worktree_matches_pr(worktree, branch, local_head, found.get("headRefOid") or "", grp.get("upstream", "")):
+            results.append({"pr_key": pr_key, "action": "skipped", "why": "PR head does not match local worktree history"})
+            continue
+
+        seen_keys.add(pr_key)
+        existing = get_pr_watch(store, pr_key)
+        owner, busy_reason = pick_owner_terminal(grp, preferred_terminal=(existing or {}).get("terminal"))
+        owner_addr = owner["address"] if owner else None
+
+        try:
+            details = fetch_pr_fn(repo, number)
+        except Exception as e:
+            err = f"{pr_key}: {e}"
+            errors.append(err)
+            if not dry_run and existing:
+                upsert_pr_watch(store, pr_key, last_error=str(e)[:300], last_checked_at=now)
+            results.append({"pr_key": pr_key, "terminal": owner_addr, "action": "error", "error": str(e)})
+            continue
+
+        pr_reviews_on = eff_watch_reviews and (bool(existing.get("watch_reviews", 1)) if existing else True)
+        ev = parse_pr_evaluation(details, watch_reviews=pr_reviews_on)
+        summary = summarize_issues(ev)
+
+        prev_sha = (existing or {}).get("last_notified_sha")
+        prev_fp = (existing or {}).get("last_notified_fingerprint")
+        prev_notified_at = int((existing or {}).get("last_notified_at") or 0)
+        notify_rounds = int((existing or {}).get("notify_rounds") or 0)
+        total_rounds = int((existing or {}).get("total_rounds") or 0)
+        paused = bool((existing or {}).get("paused"))
+        green_notified_sha = (existing or {}).get("green_notified_sha")
+
+        # Reset per-SHA round counter whenever the PR moves to a new commit.
+        if prev_sha and ev["head_sha"] and prev_sha != ev["head_sha"]:
+            notify_rounds = 0
+
+        base_record: dict[str, Any] = {
+            "repo": repo,
+            "number": number,
+            "url": ev["url"] or found.get("url") or "",
+            "title": ev["title"] or found.get("title") or f"PR #{number}",
+            "branch": branch,
+            "base_branch": ev["base_branch"],
+            "worktree": worktree,
+            "terminal": owner_addr,
+            "head_sha": ev["head_sha"],
+            "is_draft": 1 if ev["is_draft"] else 0,
+            "mergeable": ev["mergeable"],
+            "merge_state": ev["merge_state"],
+            "checks_summary": ev["checks_summary"],
+            "review_summary": ev["review_summary"],
+            "last_issue_fingerprint": ev["issue_fingerprint"],
+            "notify_rounds": notify_rounds,
+            "total_rounds": total_rounds,
+            "last_error": None,
+            "summary": summary,
+            "last_checked_at": now,
+        }
+
+        def save_watch(**overrides: Any) -> None:
+            upsert_pr_watch(store, pr_key, **{**base_record, **overrides})
+
+        if ev["pr_state"] != "OPEN":
+            if not dry_run:
+                save_watch(state="closed", summary=f"PR {ev['pr_state'].lower()}")
+            results.append({"pr_key": pr_key, "terminal": owner_addr, "action": "closed", "summary": ev["pr_state"]})
+            continue
+
+        if paused and not force:
+            if not dry_run:
+                save_watch(state="paused")
+            results.append({"pr_key": pr_key, "terminal": owner_addr, "action": "paused", "summary": summary})
+            continue
+
+        if ev["is_draft"] and not watch_drafts and not force:
+            if not dry_run:
+                save_watch(state="watching", summary=f"Draft · {summary}")
+            results.append({"pr_key": pr_key, "terminal": owner_addr, "action": "skipped_draft", "summary": summary})
+            continue
+
+        if ev["is_green"]:
+            if not dry_run:
+                save_watch(state="green", green_notified_sha=ev["head_sha"])
+                if owner_addr and green_notified_sha != ev["head_sha"] and total_rounds > 0:
+                    task = store.by_terminal(owner_addr)
+                    if task:
+                        store.update(task["id"], note=f"PR #{number} is green!", needs_you=None)
+                    _log(f"{pr_key} is green at {ev['head_sha'][:7]} (after {total_rounds} rounds)")
+            results.append({"pr_key": pr_key, "terminal": owner_addr, "action": "green", "summary": summary})
+            continue
+
+        if not ev["has_actionable"]:
+            state = "pending" if ev["pending_checks"] or ev["mergeable_unknown"] or ev.get("checks_starting") else "watching"
+            if not dry_run:
+                save_watch(state=state)
+            results.append({"pr_key": pr_key, "terminal": owner_addr, "action": state, "summary": summary})
+            continue
+
+        # Actionable issues exist! Decide whether to wait, dedup, escalate, or notify.
+        only_reviews = not ev["has_conflict"] and not ev["failed_checks"]
+        if only_reviews and ev["non_preview_pending"] and not force:
+            # Wait for in-progress CI jobs to finish so CI failures + review comments batch into one prompt.
+            if not dry_run:
+                save_watch(state="pending", summary=f"Waiting on CI · {summary}")
+            results.append(
+                {
+                    "pr_key": pr_key,
+                    "terminal": owner_addr,
+                    "action": "waiting_ci",
+                    "why": "non-preview CI checks still running before sending review-only findings",
+                    "summary": summary,
+                }
+            )
+            continue
+
+        if not force and prev_fp and ev["issue_fingerprint"] == prev_fp and prev_sha == ev["head_sha"]:
+            if not dry_run:
+                save_watch(state="notified")
+            results.append(
+                {
+                    "pr_key": pr_key,
+                    "terminal": owner_addr,
+                    "action": "deduped",
+                    "why": f"already notified for commit {ev['head_sha'][:7]} with identical issues",
+                    "summary": summary,
+                }
+            )
+            continue
+
+        if busy_reason and not dry_run:
+            save_watch(state="action_needed")
+            results.append(
+                {
+                    "pr_key": pr_key,
+                    "terminal": owner_addr,
+                    "action": "deferred_busy",
+                    "why": busy_reason,
+                    "summary": summary,
+                }
+            )
+            continue
+
+        if _local_ahead_of_pr(worktree, branch, local_head, ev["head_sha"]) and prev_sha == ev["head_sha"] and not force:
+            if not dry_run:
+                save_watch(state="action_needed", summary=f"Unpushed local commits · {summary}")
+            results.append(
+                {
+                    "pr_key": pr_key,
+                    "terminal": owner_addr,
+                    "action": "deferred_unpushed",
+                    "why": "local branch already has unpushed commits ahead of PR HEAD",
+                    "summary": summary,
+                }
+            )
+            continue
+
+        if not force and prev_sha == ev["head_sha"] and prev_notified_at and (now - prev_notified_at) < MIN_NOTIFY_COOLDOWN_SEC * 1000:
+            if not dry_run:
+                save_watch(state="notified")
+            results.append(
+                {
+                    "pr_key": pr_key,
+                    "terminal": owner_addr,
+                    "action": "cooldown",
+                    "why": f"within {MIN_NOTIFY_COOLDOWN_SEC}s cooldown on {ev['head_sha'][:7]}",
+                    "summary": summary,
+                }
+            )
+            continue
+
+        if not force and (notify_rounds >= MAX_ROUNDS_PER_SHA or total_rounds >= MAX_TOTAL_ROUNDS):
+            reason = (
+                f"Reached {MAX_TOTAL_ROUNDS} auto-fix rounds on PR #{number}"
+                if total_rounds >= MAX_TOTAL_ROUNDS
+                else f"Still failing after {notify_rounds} rounds on {ev['head_sha'][:7]}"
+            )
+            if not dry_run:
+                save_watch(state="escalated", summary=f"Needs you · {summary}")
+                if owner_addr:
+                    task = store.by_terminal(owner_addr)
+                    if task:
+                        store.update(task["id"], needs_you=f"PR #{number}: {reason} ({summary[:120]})")
+                _log(f"escalated {pr_key}: {reason}")
+            results.append(
+                {
+                    "pr_key": pr_key,
+                    "terminal": owner_addr,
+                    "action": "escalated",
+                    "why": reason,
+                    "summary": summary,
+                }
+            )
+            continue
+
+        # Re-verify target terminal state right before sending to avoid racing with user or new turns.
+        if not owner_addr:
+            results.append({"pr_key": pr_key, "action": "skipped", "why": "no owning terminal"})
+            continue
+
+        if not dry_run:
+            fresh = lookup_terminal(owner_addr)
+            if not fresh or not _is_local_agent(fresh):
+                results.append({"pr_key": pr_key, "terminal": owner_addr, "action": "skipped", "why": "terminal no longer a live agent"})
+                continue
+            _, fresh_state = _terminal_agent_and_state(fresh)
+            if fresh_state in ("working", "blocked"):
+                save_watch(state="action_needed")
+                results.append(
+                    {
+                        "pr_key": pr_key,
+                        "terminal": owner_addr,
+                        "action": "deferred_busy",
+                        "why": f"terminal {owner_addr} became {fresh_state}",
+                        "summary": summary,
+                    }
+                )
+                continue
+
+        # Fetch failed job logs for up to MAX_FAILED_LOG_JOBS failing checks.
+        job_logs: dict[str, str] = {}
+        for check in ev["failed_checks"][:MAX_FAILED_LOG_JOBS]:
+            snippet = fetch_log_fn(repo, check)
+            if snippet:
+                job_logs[check["name"]] = snippet
+
+        next_round = notify_rounds + 1
+        next_total = total_rounds + 1
+        message = build_agent_message(repo, number, ev, job_logs=job_logs, round_num=next_total)
+
+        if dry_run:
+            results.append(
+                {
+                    "pr_key": pr_key,
+                    "terminal": owner_addr,
+                    "busy_reason": busy_reason,
+                    "action": "would_notify",
+                    "round": next_total,
+                    "head_sha": ev["head_sha"],
+                    "fingerprint": ev["issue_fingerprint"],
+                    "summary": summary,
+                    "message": message,
+                }
+            )
+            continue
+
+        try:
+            sender(owner_addr, message)
+        except Exception as e:
+            err = f"hc send {owner_addr} failed: {e}"
+            errors.append(err)
+            save_watch(state="action_needed", last_error=err[:300])
+            results.append({"pr_key": pr_key, "terminal": owner_addr, "action": "send_failed", "error": err})
+            continue
+
+        save_watch(
+            state="notified",
+            last_notified_sha=ev["head_sha"],
+            last_notified_fingerprint=ev["issue_fingerprint"],
+            last_notified_at=now,
+            notify_rounds=next_round,
+            total_rounds=next_total,
+            summary=f"Notified (round {next_total}) · {summary}",
+        )
+        task = store.by_terminal(owner_addr)
+        if task:
+            store.update(
+                task["id"],
+                status="working",
+                needs_you=None,
+                note=f"PR #{number} CI fix sent (round {next_total}): {summary[:100]}",
+            )
+        _log(f"notified {owner_addr} for {pr_key} @ {ev['head_sha'][:7]} (round {next_total}): {summary}")
+        results.append(
+            {
+                "pr_key": pr_key,
+                "terminal": owner_addr,
+                "action": "notified",
+                "round": next_total,
+                "head_sha": ev["head_sha"],
+                "fingerprint": ev["issue_fingerprint"],
+                "summary": summary,
+            }
+        )
+
+    # Check previously watched PRs that are no longer tied to a live session -> mark closed if merged/closed.
+    if not pr_filter and not terminal_filter and not dry_run:
+        live_addrs = {t["address"] for t in terminals if _is_local_agent(t)}
+        for row in list_pr_watches(store, include_closed=False):
+            if row["pr_key"] in seen_keys:
+                continue
+            if row.get("terminal") and row["terminal"] not in live_addrs:
+                # Re-check PR state if it hasn't been checked in 5 minutes.
+                last_chk = int(row.get("last_checked_at") or 0)
+                if now - last_chk >= 300_000:
+                    try:
+                        details = fetch_pr_fn(row["repo"], int(row["number"]))
+                        st = (details.get("state") or "OPEN").upper()
+                        if st != "OPEN":
+                            upsert_pr_watch(store, row["pr_key"], terminal=None, state="closed", summary=f"PR {st.lower()}", last_checked_at=now)
+                        else:
+                            upsert_pr_watch(store, row["pr_key"], terminal=None, last_checked_at=now)
+                    except Exception:
+                        upsert_pr_watch(store, row["pr_key"], terminal=None, last_checked_at=now)
+                else:
+                    upsert_pr_watch(store, row["pr_key"], terminal=None)
+
+    if not dry_run:
+        store.set_meta("pr_watch_last_run", str(now))
+        if errors:
+            store.set_meta("pr_watch_last_error", errors[0][:240])
+        else:
+            store.del_meta("pr_watch_last_error")
+
+    return {
+        "status": "ok" if not errors else "partial_error",
+        "discovered": len(seen_keys),
+        "results": results,
+        "errors": errors,
+    }
