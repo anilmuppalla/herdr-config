@@ -1111,7 +1111,8 @@ export default class Spaces extends View {
             .tooltip("Browse worktrees").on_click(() => openOverlay({ mod: "claude-worktree", kind: "dialog", width: 560, height: 480, props: { action: "open" } })).child(svg("mods/workspace-chrome/git-branch.svg").size(14))))
           .child(div().id("space-new").size(26).flex_none().flex().items_center().justify_center().rounded(6).hover(s => s.bg(t.hover).text_color(t.foreground))
             .tooltip("New worktree or space").on_click(() => openOverlay({ mod: "claude-worktree", kind: "dialog", width: 440, height: 320, props: { action: "new" } })).child(svg("mods/workspace-chrome/plus.svg").size(14))))))
-      .when(!activity, el => el.child(v_flex().flex_1().min_h(0).px(collapsed ? 0 : 8).pb(14).overflow_y_scrollbar().mode("always").track_scroll(this.scroll)
+      // A 2px gap keeps a hovered or selected row's background off its neighbour's.
+      .when(!activity, el => el.child(v_flex().flex_1().min_h(0).px(collapsed ? 0 : 8).pb(14).gap(2).overflow_y_scrollbar().mode("always").track_scroll(this.scroll)
         // The window resizing shrinks this list and can push the active space out.
         .on_size_change((_size, cx) => { if (this.activeAt >= 0) { this.scroll.scroll_to_item(this.activeAt); cx.notify(); } })
         .on_mouse_up("left", (_e, cx) => { this.pressed = null; cx.notify(); })
