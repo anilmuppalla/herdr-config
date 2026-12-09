@@ -42,6 +42,10 @@ const RAIL_CELL = 32;
 // A space's name and its git tail never shrink below this, so a short one ("api")
 // stays readable instead of turning into an ellipsis next to a long branch.
 const SIDE_MIN = 48;
+// When the row is full the git tail gives way first: the name's shrink rate is next to
+// nothing against the tail's 1, so it keeps its width until the tail is at SIDE_MIN
+// (flexbox then hands the rest to the name). A long branch can't squeeze the name.
+const NAME_SHRINK = 0.001;
 const railCell = (el) => h_flex().flex_none().justify_center().child(el);
 const where = (s, ps) => JSON.stringify([s.machine ?? null, place(s, ps)]);
 const base = (path) => path.replace(/\/+$/, "").split("/").pop();
@@ -941,7 +945,7 @@ export default class Spaces extends View {
   // Only what's unusual, after the name: "herdr \u00b7 spike #12 \u21912 \u21931". The repo
   // goes on worktree rows (their checkout's row says it) and when the name says it; the
   // branch when the name says it (a worktree is named after its branch) and on master/main.
-  // When the row is full, it and the name both start from their text's width and give way in proportion.
+  // When the row is full, this gives way before the name (NAME_SHRINK).
   gitTail(g, tree, name, t) {
     const raw = g.branch ?? "detached";
     const fullName = name.toLowerCase();
@@ -1036,7 +1040,7 @@ export default class Spaces extends View {
               .on_click((_e, cx) => { cx.stop_propagation(); exec(CURSOR, [g.top]).catch(() => {}); }))
             .child(done ? svg("mods/workspace-chrome/check.svg").size(12).text_color("#ffffff")
               : known ? svg(`mods/my-sidebar/${g ? "code" : "labs"}.svg`).size(12).text_color("#ffffff") : spaceAvatar(w.name))))
-          .child(div().flex_initial().min_w(SIDE_MIN).truncate().text_color(done ? t.dim : t.foreground).child(w.name))
+          .child(div().flex_initial().flex_shrink(NAME_SHRINK).min_w(SIDE_MIN).truncate().text_color(done ? t.dim : t.foreground).child(w.name))
           .child(g ? this.gitTail(g, tree, w.name, t) : div().flex_1())
           .when((shared("space.pinned") ?? []).includes(w.id), el => el.child(svg("mods/workspace-chrome/pin.svg").size(11).flex_none().text_color(t.dim))),
       );
