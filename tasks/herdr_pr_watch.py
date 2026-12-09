@@ -38,7 +38,13 @@ CANCELLED_CONCLUSIONS = {"CANCELLED", "STALE"}
 FAILING_STATES = {"FAILURE", "ERROR"}
 PENDING_STATES = {"PENDING", "EXPECTED"}
 PASSING_STATES = {"SUCCESS"}
-IGNORED_REVIEW_AUTHORS = {"vercel", "linear-code", "codecov", "dependabot", "renovate"}
+IGNORED_REVIEW_AUTHORS = {"vercel", "linear-code", "codecov", "dependabot", "renovate", "github-actions"}
+OWNER_COMMAND_RE = re.compile(r"^\s*(?:[@/](?:herdr|agent)|/fix)\b", re.IGNORECASE)
+NON_ACTIONABLE_COMMENT_RE = re.compile(
+    r"^(?:lgtm|looks\s+good(?:\s+to\s+me)?|ship\s+it|sgtm|nice(?:\s+work)?|great(?:\s+job)?|"
+    r"awesome|thanks?(?:\s+you)?|ty|np|approved|\+1|[👍🚀🎉❤️🙌✅🔥💯]+)[!.\s👍🚀🎉❤️🙌✅🔥💯]*$",
+    re.IGNORECASE,
+)
 PREVIEW_CHECK_RE = re.compile(r"\b(vercel|netlify|chromatic|storybook|preview)\b", re.IGNORECASE)
 GITHUB_REMOTE_RE = re.compile(
     r"(?:git@github\.com:|https?://(?:[^@]+@)?github\.com/|ssh://git@github\.com/)([\w.-]+)/([\w.-]+?)(?:\.git)?/?$"
@@ -76,6 +82,8 @@ create table if not exists pr_watches (
   summary text,
   paused integer default 0,
   watch_reviews integer default 1,
+  watch_comments integer default 1,
+  handled_comment_ids text,
   created_at integer not null,
   updated_at integer not null,
   last_checked_at integer
@@ -83,6 +91,11 @@ create table if not exists pr_watches (
 create index if not exists pr_watches_terminal on pr_watches(terminal);
 create index if not exists pr_watches_state on pr_watches(state);
 """
+
+PR_WATCH_MIGRATIONS = (
+    ("watch_comments", "integer default 1"),
+    ("handled_comment_ids", "text"),
+)
 
 PR_DETAILS_QUERY = """
 query($owner:String!, $repo:String!, $num:Int!) {
@@ -138,13 +151,25 @@ query($owner:String!, $repo:String!, $num:Int!) {
           }
         }
       }
+      comments(last: 50) {
+        nodes {
+          id
+          body
+          createdAt
+          updatedAt
+          isMinimized
+          url
+          author { __typename login }
+        }
+      }
       reviews(last: 30) {
         nodes {
           id
           state
           body
           submittedAt
-          author { login }
+          url
+          author { __typename login }
           commit { oid }
         }
       }
@@ -161,7 +186,7 @@ query($owner:String!, $repo:String!, $num:Int!) {
               id
               body
               createdAt
-              author { login }
+              author { __typename login }
             }
           }
         }
@@ -182,6 +207,10 @@ def _log(msg: str) -> None:
 
 def init_pr_watch_schema(db: Any) -> None:
     db.executescript(PR_WATCH_SCHEMA)
+    existing = {row["name"] for row in db.execute("pragma table_info(pr_watches)").fetchall()}
+    for col, spec in PR_WATCH_MIGRATIONS:
+        if col not in existing:
+            db.execute(f"alter table pr_watches add column {col} {spec}")
     db.commit()
 
 
@@ -462,8 +491,31 @@ def clean_review_body(body: str, max_chars: int = 550) -> str:
     return compact
 
 
-def parse_pr_evaluation(pr: dict[str, Any], *, watch_reviews: bool = True) -> dict[str, Any]:
-    """Classify checks, merge conflicts, and unresolved review findings from a GraphQL PR payload."""
+def _is_bot_author(author_obj: dict[str, Any] | None) -> bool:
+    if not isinstance(author_obj, dict):
+        return False
+    if (author_obj.get("__typename") or "").lower() == "bot":
+        return True
+    login = (author_obj.get("login") or "").lower()
+    return login in IGNORED_REVIEW_AUTHORS or login.endswith("[bot]")
+
+
+def _is_owner_command(body: str) -> bool:
+    return bool(OWNER_COMMAND_RE.match(body or ""))
+
+
+def _is_non_actionable_ack(cleaned: str) -> bool:
+    return bool(NON_ACTIONABLE_COMMENT_RE.match((cleaned or "").strip()))
+
+
+def parse_pr_evaluation(
+    pr: dict[str, Any],
+    *,
+    watch_reviews: bool = True,
+    watch_comments: bool = True,
+    handled_comments: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Classify checks, merge conflicts, unresolved review threads, and PR comments from a GraphQL PR payload."""
     pr_state = (pr.get("state") or "OPEN").upper()
     is_draft = bool(pr.get("isDraft"))
     head_sha = pr.get("headRefOid") or ""
@@ -472,6 +524,7 @@ def parse_pr_evaluation(pr: dict[str, Any], *, watch_reviews: bool = True) -> di
     merge_state = (pr.get("mergeStateStatus") or "UNKNOWN").upper()
     has_conflict = mergeable == "CONFLICTING" or merge_state == "DIRTY"
     mergeable_unknown = mergeable == "UNKNOWN"
+    handled = handled_comments or {}
 
     # Extract latest commit's statusCheckRollup contexts.
     commit_nodes = ((pr.get("commits") or {}).get("nodes") or [])
@@ -581,32 +634,109 @@ def parse_pr_evaluation(pr: dict[str, Any], *, watch_reviews: bool = True) -> di
         # If the PR author already replied last, wait for the reviewer instead of nagging.
         if pr_author and last_author.lower() == pr_author:
             continue
-        cleaned = clean_review_body(first.get("body") or "")
-        if not cleaned:
+        cleaned_first = clean_review_body(first.get("body") or "")
+        cleaned_last = clean_review_body(last.get("body") or "")
+        if len(comments) > 1 and cleaned_last:
+            body_text = f"{cleaned_last} (follow-up on thread started by @{first_author}: {cleaned_first[:140]})" if cleaned_first else cleaned_last
+        else:
+            body_text = cleaned_first or cleaned_last
+        if not body_text:
             continue
         actionable_threads.append(
             {
                 "id": thread.get("id") or "",
                 "path": thread.get("path") or "",
                 "line": thread.get("line") or thread.get("originalLine"),
-                "author": first_author,
-                "body": cleaned,
+                "author": last_author if len(comments) > 1 else first_author,
+                "body": body_text,
                 "last_comment_id": last.get("id") or "",
-                "created_at": first.get("createdAt") or "",
+                "created_at": last.get("createdAt") or first.get("createdAt") or "",
+                "is_bot": _is_bot_author(last.get("author") if len(comments) > 1 else first.get("author")),
             }
         )
 
-    # Latest formal review per author -> catch CHANGES_REQUESTED.
+    # Latest formal review per author -> catch CHANGES_REQUESTED, plus top-level human COMMENTED reviews.
     latest_review_by_author: dict[str, dict[str, Any]] = {}
+    actionable_comments: list[dict[str, Any]] = []
     for rev in ((pr.get("reviews") or {}).get("nodes") or []):
         if not isinstance(rev, dict):
             continue
         st = (rev.get("state") or "").upper()
-        author = ((rev.get("author") or {}).get("login") or "")
-        if not author or author.lower() == pr_author or author.lower() in IGNORED_REVIEW_AUTHORS:
+        author_obj = rev.get("author") or {}
+        author = author_obj.get("login") or ""
+        if not author or author.lower() in IGNORED_REVIEW_AUTHORS:
             continue
-        if st in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+        if st in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED") and author.lower() != pr_author:
             latest_review_by_author[author.lower()] = rev
+        elif st == "COMMENTED" and not _is_bot_author(author_obj):
+            raw_body = rev.get("body") or ""
+            is_cmd = author.lower() == pr_author and _is_owner_command(raw_body)
+            if author.lower() == pr_author and not is_cmd:
+                continue
+            cleaned = clean_review_body(raw_body)
+            if not cleaned or (not is_cmd and _is_non_actionable_ack(cleaned)):
+                continue
+            rev_id = rev.get("id") or ""
+            stamp = rev.get("submittedAt") or ""
+            if rev_id and handled.get(rev_id) == stamp:
+                continue
+            actionable_comments.append(
+                {
+                    "id": rev_id,
+                    "kind": "review_comment",
+                    "author": author,
+                    "is_owner_command": is_cmd,
+                    "body": cleaned,
+                    "updated_at": stamp,
+                    "url": rev.get("url") or "",
+                }
+            )
+
+    # Top-level PR conversation comments (human feedback, questions, and owner `/herdr` commands).
+    raw_comments = [c for c in ((pr.get("comments") or {}).get("nodes") or []) if isinstance(c, dict)]
+    # Latest non-command reply timestamp by the PR author: older conversation comments are treated as answered.
+    latest_owner_reply_ts = ""
+    for c in raw_comments:
+        if c.get("isMinimized"):
+            continue
+        a_login = ((c.get("author") or {}).get("login") or "").lower()
+        if pr_author and a_login == pr_author and not _is_owner_command(c.get("body") or ""):
+            ts = c.get("createdAt") or ""
+            if ts > latest_owner_reply_ts:
+                latest_owner_reply_ts = ts
+
+    for c in raw_comments:
+        if c.get("isMinimized"):
+            continue
+        author_obj = c.get("author") or {}
+        author = author_obj.get("login") or ""
+        if not author or _is_bot_author(author_obj):
+            continue
+        raw_body = c.get("body") or ""
+        is_cmd = bool(pr_author and author.lower() == pr_author and _is_owner_command(raw_body))
+        if pr_author and author.lower() == pr_author and not is_cmd:
+            continue
+        cleaned = clean_review_body(raw_body, max_chars=700)
+        if not cleaned or (not is_cmd and _is_non_actionable_ack(cleaned)):
+            continue
+        cid = c.get("id") or ""
+        stamp = c.get("updatedAt") or c.get("createdAt") or ""
+        if cid and handled.get(cid) == stamp:
+            continue
+        # If the PR author already replied in conversation after a human comment, don't re-trigger it.
+        if not is_cmd and latest_owner_reply_ts and stamp and stamp < latest_owner_reply_ts:
+            continue
+        actionable_comments.append(
+            {
+                "id": cid,
+                "kind": "owner_command" if is_cmd else "pr_comment",
+                "author": author,
+                "is_owner_command": is_cmd,
+                "body": cleaned,
+                "updated_at": stamp,
+                "url": c.get("url") or "",
+            }
+        )
 
     changes_requested: list[dict[str, Any]] = []
     for rev in latest_review_by_author.values():
@@ -622,6 +752,7 @@ def parse_pr_evaluation(pr: dict[str, Any], *, watch_reviews: bool = True) -> di
 
     active_threads = actionable_threads if watch_reviews else []
     active_cr = changes_requested if watch_reviews else []
+    active_comments = actionable_comments if watch_comments else []
 
     # Guard against declaring green in the first 90s after a push before GitHub registers CheckRuns.
     checks_starting = False
@@ -636,7 +767,7 @@ def parse_pr_evaluation(pr: dict[str, Any], *, watch_reviews: bool = True) -> di
             except ValueError:
                 pass
 
-    has_actionable = bool(has_conflict or failed_checks or active_threads or active_cr)
+    has_actionable = bool(has_conflict or failed_checks or active_threads or active_cr or active_comments)
     is_green = (
         pr_state == "OPEN"
         and not has_conflict
@@ -647,15 +778,17 @@ def parse_pr_evaluation(pr: dict[str, Any], *, watch_reviews: bool = True) -> di
         and not cancelled_checks
         and not active_threads
         and not active_cr
+        and not active_comments
     )
 
-    # Deterministic fingerprint of exact SHA + failing checks + conflict + unresolved review items.
+    # Deterministic fingerprint of exact SHA + failing checks + conflict + unresolved review items + PR comments.
     fp_payload = {
         "sha": head_sha,
         "conflict": has_conflict,
         "failed": sorted(f"{c['name']}:{c['conclusion']}" for c in failed_checks),
         "threads": sorted(f"{t['id']}:{t['last_comment_id']}" for t in active_threads),
         "changes_requested": sorted(r["id"] for r in active_cr),
+        "comments": sorted(f"{c['id']}:{c['updated_at']}" for c in active_comments),
     }
     issue_fingerprint = (
         hashlib.sha256(json.dumps(fp_payload, sort_keys=True).encode("utf-8")).hexdigest()[:16]
@@ -676,7 +809,12 @@ def parse_pr_evaluation(pr: dict[str, Any], *, watch_reviews: bool = True) -> di
         "unresolved_threads": all_unresolved,
         "actionable_threads": len(actionable_threads),
         "changes_requested": len(changes_requested),
-        "authors": sorted({t["author"] for t in actionable_threads} | {r["author"] for r in changes_requested}),
+        "actionable_comments": len(actionable_comments),
+        "authors": sorted(
+            {t["author"] for t in actionable_threads}
+            | {r["author"] for r in changes_requested}
+            | {c["author"] for c in actionable_comments}
+        ),
     }
 
     return {
@@ -699,6 +837,7 @@ def parse_pr_evaluation(pr: dict[str, Any], *, watch_reviews: bool = True) -> di
         "cancelled_checks": cancelled_checks,
         "actionable_threads": active_threads,
         "changes_requested": active_cr,
+        "actionable_comments": active_comments,
         "has_actionable": has_actionable,
         "is_green": is_green,
         "issue_fingerprint": issue_fingerprint,
@@ -723,6 +862,9 @@ def summarize_issues(ev: dict[str, Any]) -> str:
     n_cr = len(ev["changes_requested"])
     if n_cr:
         parts.append(f"{n_cr} changes requested")
+    n_comments = len(ev.get("actionable_comments") or [])
+    if n_comments:
+        parts.append(f"{n_comments} PR {'comment' if n_comments == 1 else 'comments'}")
     if parts:
         return " · ".join(parts)
     n_pend = len(ev["pending_checks"])
@@ -797,12 +939,33 @@ def build_agent_message(
         lines.append("")
         section += 1
 
-    lines.append(
-        f"Please address the merge conflict / failing CI checks and evaluate each review finding above. "
-        f"Fix valid issues, run relevant local checks/tests, commit and push to `{ev['branch']}` "
-        f"(and reply to or resolve any review threads you fix or intentionally decline). "
-        f"I will keep watching PR #{number} on the new commit until CI is green."
-    )
+    actionable_comments = ev.get("actionable_comments") or []
+    if actionable_comments:
+        lines.append(f"{section}. New PR comments requiring follow-on action ({len(actionable_comments)}):")
+        for cm in actionable_comments[:8]:
+            tag = "owner command" if cm.get("is_owner_command") else ("review comment" if cm.get("kind") == "review_comment" else "PR comment")
+            url_part = f" ({cm['url']})" if cm.get("url") else ""
+            lines.append(f"   - [@{cm['author']} · {tag}]{url_part}: {cm['body']}")
+        if len(actionable_comments) > 8:
+            lines.append(f"   - … and {len(actionable_comments) - 8} more new comments")
+        lines.append("")
+        section += 1
+
+    has_ci_or_conflict = bool(ev["has_conflict"] or ev["failed_checks"])
+    if actionable_comments and not has_ci_or_conflict and not ev["actionable_threads"] and not ev["changes_requested"]:
+        lines.append(
+            f"Please handle the PR comment(s) above and take the appropriate follow-on action:\n"
+            f"- If code or PR changes are requested, implement them cleanly, run relevant local checks/tests, commit and push to `{ev['branch']}`, and reply on PR #{number} (`gh pr comment {number} -R {repo} --body ...`) summarizing what changed.\n"
+            f"- If it is a question or clarification request, verify the facts in the codebase and post a concise reply on PR #{number}.\n"
+            f"- If a comment asks for a destructive or external action (like merging the PR or deploying), stop and confirm with Anil instead of executing it automatically.\n"
+            f"I will keep watching PR #{number} for CI status and any new comments."
+        )
+    else:
+        lines.append(
+            f"Please address the merge conflict / failing CI checks, evaluate each review finding, and take the appropriate follow-on action for any new PR comments above. "
+            f"Fix valid issues, run relevant local checks/tests, commit and push to `{ev['branch']}`, and reply to (or resolve) each review thread / PR comment you address or decline "
+            f"(do not auto-merge the PR). I will keep watching PR #{number} on the new commit until CI is green and comments are addressed."
+        )
     msg = "\n".join(lines).strip()
     if len(msg) > MAX_MESSAGE_CHARS:
         msg = msg[: MAX_MESSAGE_CHARS - 80].rstrip() + "\n… (truncated)\nPlease fix, verify locally, and push."
@@ -820,7 +983,7 @@ def list_pr_watches(store: Any, *, include_closed: bool = False) -> list[dict[st
     out: list[dict[str, Any]] = []
     for r in rows:
         d = dict(r)
-        for json_col in ("checks_summary", "review_summary"):
+        for json_col in ("checks_summary", "review_summary", "handled_comment_ids"):
             if isinstance(d.get(json_col), str) and d[json_col]:
                 try:
                     d[json_col] = json.loads(d[json_col])
@@ -829,8 +992,22 @@ def list_pr_watches(store: Any, *, include_closed: bool = False) -> list[dict[st
         d["paused"] = bool(d.get("paused"))
         d["is_draft"] = bool(d.get("is_draft"))
         d["watch_reviews"] = bool(d.get("watch_reviews", 1))
+        d["watch_comments"] = bool(d.get("watch_comments", 1))
         out.append(d)
     return out
+
+
+def _parse_handled_comments(raw: Any) -> dict[str, str]:
+    if isinstance(raw, dict):
+        return {str(k): str(v) for k, v in raw.items()}
+    if isinstance(raw, str) and raw.strip():
+        try:
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                return {str(k): str(v) for k, v in data.items()}
+        except ValueError:
+            pass
+    return {}
 
 
 def get_pr_watch(store: Any, pr_key_or_num: str) -> dict[str, Any] | None:
@@ -847,7 +1024,7 @@ def get_pr_watch(store: Any, pr_key_or_num: str) -> dict[str, Any] | None:
 def upsert_pr_watch(store: Any, pr_key: str, **fields: Any) -> dict[str, Any]:
     now = _now_ms()
     existing = get_pr_watch(store, pr_key)
-    for json_col in ("checks_summary", "review_summary"):
+    for json_col in ("checks_summary", "review_summary", "handled_comment_ids"):
         if json_col in fields and not isinstance(fields[json_col], str) and fields[json_col] is not None:
             fields[json_col] = json.dumps(fields[json_col])
     if existing:
@@ -873,6 +1050,11 @@ def is_pr_watch_reviews_enabled(store: Any) -> bool:
     return val != "0"
 
 
+def is_pr_watch_comments_enabled(store: Any) -> bool:
+    val = store.get_meta("pr_watch_comments")
+    return val != "0"
+
+
 def set_pr_watch_paused(store: Any, pr_key_or_num: str, paused: bool) -> dict[str, Any]:
     row = get_pr_watch(store, pr_key_or_num)
     if not row:
@@ -892,6 +1074,7 @@ def reset_pr_watch(store: Any, pr_key_or_num: str) -> dict[str, Any]:
         last_notified_sha=None,
         last_notified_fingerprint=None,
         last_notified_at=None,
+        handled_comment_ids=None,
         notify_rounds=0,
         total_rounds=0,
         green_notified_sha=None,
@@ -906,6 +1089,7 @@ def pr_watch_status(store: Any, *, include_closed: bool = False) -> dict[str, An
     return {
         "enabled": is_pr_watch_enabled(store),
         "watch_reviews": is_pr_watch_reviews_enabled(store),
+        "watch_comments": is_pr_watch_comments_enabled(store),
         "last_run_at": int(store.get_meta("pr_watch_last_run") or 0) or None,
         "last_error": store.get_meta("pr_watch_last_error"),
         "watches": list_pr_watches(store, include_closed=include_closed),
@@ -1013,6 +1197,7 @@ def action_pr_watch(
     pr_filter: str | None = None,
     terminal_filter: str | None = None,
     watch_reviews: bool | None = None,
+    watch_comments: bool | None = None,
     watch_drafts: bool = False,
     list_terminals: Callable[[], list[dict[str, Any]]],
     lookup_terminal: Callable[[str], dict[str, Any] | None],
@@ -1043,6 +1228,7 @@ def action_pr_watch(
             pr_filter=pr_filter,
             terminal_filter=terminal_filter,
             watch_reviews=watch_reviews,
+            watch_comments=watch_comments,
             watch_drafts=watch_drafts,
             list_terminals=list_terminals,
             lookup_terminal=lookup_terminal,
@@ -1069,6 +1255,7 @@ def _run_pr_watch_unlocked(
     pr_filter: str | None,
     terminal_filter: str | None,
     watch_reviews: bool | None,
+    watch_comments: bool | None,
     watch_drafts: bool,
     list_terminals: Callable[[], list[dict[str, Any]]],
     lookup_terminal: Callable[[str], dict[str, Any] | None],
@@ -1085,6 +1272,7 @@ def _run_pr_watch_unlocked(
         return {"status": "disabled", "why": "pr-watch is globally paused", "results": []}
 
     eff_watch_reviews = is_pr_watch_reviews_enabled(store) if watch_reviews is None else watch_reviews
+    eff_watch_comments = is_pr_watch_comments_enabled(store) if watch_comments is None else watch_comments
     terminals = list_terminals()
     groups = discover_session_worktrees(store, terminals, inspect_git=inspect_git, terminal_filter=terminal_filter)
 
@@ -1132,7 +1320,14 @@ def _run_pr_watch_unlocked(
             continue
 
         pr_reviews_on = eff_watch_reviews and (bool(existing.get("watch_reviews", 1)) if existing else True)
-        ev = parse_pr_evaluation(details, watch_reviews=pr_reviews_on)
+        pr_comments_on = eff_watch_comments and (bool(existing.get("watch_comments", 1)) if existing else True)
+        handled_comments = _parse_handled_comments((existing or {}).get("handled_comment_ids"))
+        ev = parse_pr_evaluation(
+            details,
+            watch_reviews=pr_reviews_on,
+            watch_comments=pr_comments_on,
+            handled_comments=handled_comments,
+        )
         summary = summarize_issues(ev)
 
         prev_sha = (existing or {}).get("last_notified_sha")
@@ -1210,9 +1405,17 @@ def _run_pr_watch_unlocked(
             continue
 
         # Actionable issues exist! Decide whether to wait, dedup, escalate, or notify.
-        only_reviews = not ev["has_conflict"] and not ev["failed_checks"]
-        if only_reviews and ev["non_preview_pending"] and not force:
-            # Wait for in-progress CI jobs to finish so CI failures + review comments batch into one prompt.
+        has_new_comments = bool(ev.get("actionable_comments"))
+        has_human_threads = any(not th.get("is_bot") for th in ev["actionable_threads"])
+        only_bot_reviews = (
+            not ev["has_conflict"]
+            and not ev["failed_checks"]
+            and not has_new_comments
+            and not ev["changes_requested"]
+            and not has_human_threads
+        )
+        if only_bot_reviews and ev["non_preview_pending"] and not force:
+            # Wait for in-progress CI jobs to finish so CI failures + automated review findings batch into one prompt.
             if not dry_run:
                 save_watch(state="pending", summary=f"Waiting on CI · {summary}")
             results.append(
@@ -1220,7 +1423,7 @@ def _run_pr_watch_unlocked(
                     "pr_key": pr_key,
                     "terminal": owner_addr,
                     "action": "waiting_ci",
-                    "why": "non-preview CI checks still running before sending review-only findings",
+                    "why": "non-preview CI checks still running before sending automated review findings",
                     "summary": summary,
                 }
             )
@@ -1253,7 +1456,12 @@ def _run_pr_watch_unlocked(
             )
             continue
 
-        if _local_ahead_of_pr(worktree, branch, local_head, ev["head_sha"]) and prev_sha == ev["head_sha"] and not force:
+        if (
+            not has_new_comments
+            and _local_ahead_of_pr(worktree, branch, local_head, ev["head_sha"])
+            and prev_sha == ev["head_sha"]
+            and not force
+        ):
             if not dry_run:
                 save_watch(state="action_needed", summary=f"Unpushed local commits · {summary}")
             results.append(
@@ -1267,7 +1475,13 @@ def _run_pr_watch_unlocked(
             )
             continue
 
-        if not force and prev_sha == ev["head_sha"] and prev_notified_at and (now - prev_notified_at) < MIN_NOTIFY_COOLDOWN_SEC * 1000:
+        if (
+            not force
+            and not has_new_comments
+            and prev_sha == ev["head_sha"]
+            and prev_notified_at
+            and (now - prev_notified_at) < MIN_NOTIFY_COOLDOWN_SEC * 1000
+        ):
             if not dry_run:
                 save_watch(state="notified")
             results.append(
@@ -1281,7 +1495,9 @@ def _run_pr_watch_unlocked(
             )
             continue
 
-        if not force and (notify_rounds >= MAX_ROUNDS_PER_SHA or total_rounds >= MAX_TOTAL_ROUNDS):
+        # New human PR comments on the same SHA shouldn't hit the per-SHA CI retry cap (still capped by MAX_TOTAL_ROUNDS).
+        per_sha_exceeded = (notify_rounds >= MAX_ROUNDS_PER_SHA) and not has_new_comments
+        if not force and (per_sha_exceeded or total_rounds >= MAX_TOTAL_ROUNDS):
             reason = (
                 f"Reached {MAX_TOTAL_ROUNDS} auto-fix rounds on PR #{number}"
                 if total_rounds >= MAX_TOTAL_ROUNDS
@@ -1365,12 +1581,18 @@ def _run_pr_watch_unlocked(
             results.append({"pr_key": pr_key, "terminal": owner_addr, "action": "send_failed", "error": err})
             continue
 
+        next_handled = dict(handled_comments)
+        for cm in ev.get("actionable_comments") or []:
+            if cm.get("id"):
+                next_handled[cm["id"]] = cm.get("updated_at") or ""
+
         save_watch(
             state="notified",
             last_notified_sha=ev["head_sha"],
             last_notified_fingerprint=ev["issue_fingerprint"],
             last_notified_at=now,
-            notify_rounds=next_round,
+            handled_comment_ids=next_handled,
+            notify_rounds=next_round if not has_new_comments or ev["has_conflict"] or ev["failed_checks"] else notify_rounds,
             total_rounds=next_total,
             summary=f"Notified (round {next_total}) · {summary}",
         )

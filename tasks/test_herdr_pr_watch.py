@@ -35,6 +35,7 @@ def _make_pr_payload(
     author: str = "anilmuppalla",
     committed_date: str | None = None,
     contexts: list[dict[str, Any]] | None = None,
+    comments: list[dict[str, Any]] | None = None,
     reviews: list[dict[str, Any]] | None = None,
     threads: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
@@ -67,6 +68,7 @@ def _make_pr_payload(
                 }
             ]
         },
+        "comments": {"nodes": comments or []},
         "reviews": {"nodes": reviews or []},
         "reviewThreads": {"nodes": threads or []},
     }
@@ -108,17 +110,30 @@ def _thread(
     tid: str,
     *,
     author: str = "cursor",
+    author_type: str = "Bot",
     body: str = "### Bug\n\nFix this bug.",
     path: str = "src/app.ts",
     line: int = 42,
     resolved: bool = False,
     outdated: bool = False,
     reply_author: str | None = None,
+    followup_body: str | None = None,
 ) -> dict[str, Any]:
-    comments = [{"id": f"{tid}-c1", "body": body, "createdAt": "2026-12-09T22:30:00Z", "author": {"login": author}}]
+    comments = [
+        {"id": f"{tid}-c1", "body": body, "createdAt": "2026-12-09T22:30:00Z", "author": {"__typename": author_type, "login": author}}
+    ]
     if reply_author:
         comments.append(
-            {"id": f"{tid}-c2", "body": "Handled", "createdAt": "2026-12-09T22:35:00Z", "author": {"login": reply_author}}
+            {"id": f"{tid}-c2", "body": "Handled", "createdAt": "2026-12-09T22:35:00Z", "author": {"__typename": "User", "login": reply_author}}
+        )
+    if followup_body:
+        comments.append(
+            {
+                "id": f"{tid}-c3",
+                "body": followup_body,
+                "createdAt": "2026-12-09T22:40:00Z",
+                "author": {"__typename": author_type, "login": author},
+            }
         )
     return {
         "id": tid,
@@ -128,6 +143,27 @@ def _thread(
         "line": line,
         "originalLine": line,
         "comments": {"nodes": comments},
+    }
+
+
+def _comment(
+    cid: str,
+    *,
+    author: str = "teammate",
+    author_type: str = "User",
+    body: str = "Can you also add a unit test for the empty-list case?",
+    created_at: str = "2026-12-09T23:00:00Z",
+    updated_at: str | None = None,
+    minimized: bool = False,
+) -> dict[str, Any]:
+    return {
+        "id": cid,
+        "body": body,
+        "createdAt": created_at,
+        "updatedAt": updated_at or created_at,
+        "isMinimized": minimized,
+        "url": f"https://github.com/suno-ai/glockenspiel/pull/71687#issuecomment-{cid}",
+        "author": {"__typename": author_type, "login": author},
     }
 
 
@@ -434,6 +470,102 @@ class PrWatchLoopTest(unittest.TestCase):
         self.assertIn("[herdr-pr-watch]", msg)
         self.assertIn("PR #71687", msg)
         self.assertIn("FAIL foo.test.ts", msg)
+
+    def test_comments_filtering_owner_commands_and_thread_followups(self) -> None:
+        pr = _make_pr_payload(
+            contexts=[_check_run("ci", conclusion="SUCCESS")],
+            comments=[
+                _comment("bot1", author="vercel", author_type="Bot", body="Preview deployed"),
+                _comment("bot2", author="corey-bara", author_type="Bot", body="Add a screenshot"),
+                _comment("ack1", author="alice", body="LGTM! 👍"),
+                _comment("old1", author="alice", body="Earlier question?", created_at="2026-12-09T22:00:00Z"),
+                _comment("reply1", author="anilmuppalla", body="Answered!", created_at="2026-12-09T22:05:00Z"),
+                _comment("new1", author="bob", body="Can you expose this prop in Storybook too?", created_at="2026-12-09T22:10:00Z"),
+                _comment("cmd1", author="anilmuppalla", body="/herdr update PR description with test plan", created_at="2026-12-09T22:15:00Z"),
+            ],
+            reviews=[
+                {"id": "rev-bot", "state": "COMMENTED", "body": "Bot summary", "submittedAt": "2026-12-09T22:00:00Z", "author": {"__typename": "Bot", "login": "suno-talos"}},
+                {"id": "rev-human", "state": "COMMENTED", "body": "Why do we need the fallback here?", "submittedAt": "2026-12-09T22:12:00Z", "url": "https://example.com/r", "author": {"__typename": "User", "login": "carol"}},
+            ],
+            threads=[
+                _thread("th-follow", author="dave", author_type="User", body="Initial nit", reply_author="anilmuppalla", followup_body="Also please handle undefined"),
+            ],
+        )
+        ev = parse_pr_evaluation(pr, watch_reviews=True, watch_comments=True)
+        comment_ids = {c["id"] for c in ev["actionable_comments"]}
+        self.assertEqual(comment_ids, {"new1", "cmd1", "rev-human"})
+        self.assertEqual(len(ev["actionable_threads"]), 1)
+        self.assertIn("Also please handle undefined", ev["actionable_threads"][0]["body"])
+        self.assertFalse(ev["is_green"])
+
+        # With watch_comments=False, PR comments and COMMENTED reviews are skipped.
+        ev_no_com = parse_pr_evaluation(pr, watch_reviews=True, watch_comments=False)
+        self.assertEqual(ev_no_com["actionable_comments"], [])
+
+    def test_pr_comment_wakes_green_pr_and_dedups_across_pushes_and_edits(self) -> None:
+        sent: list[tuple[str, str]] = []
+
+        # 1. Start green at SHA1.
+        green_pr = _make_pr_payload(head_sha="sha1", contexts=[_check_run("ci", conclusion="SUCCESS")])
+        r1 = self._run_pass(pr_payload=green_pr, sent=sent)
+        self.assertEqual(r1["results"][0]["action"], "green")
+        self.assertEqual(len(sent), 0)
+
+        # 2. Teammate leaves a PR comment -> wakes session immediately with follow-on action instructions!
+        pr_with_comment = _make_pr_payload(
+            head_sha="sha1",
+            contexts=[_check_run("ci", conclusion="SUCCESS")],
+            comments=[_comment("ic1", author="alice", body="Please add a regression test for null model.")],
+        )
+        self.now += 30_000
+        r2 = self._run_pass(pr_payload=pr_with_comment, sent=sent)
+        self.assertEqual(r2["results"][0]["action"], "notified")
+        self.assertEqual(len(sent), 1)
+        self.assertIn("Please add a regression test for null model.", sent[0][1])
+        self.assertIn("follow-on action", sent[0][1])
+
+        # 3. Agent pushes new commit SHA2 without replying in conversation -> ic1 is in handled_comment_ids, so PR goes green (ZERO re-trigger!).
+        pr_after_push = _make_pr_payload(
+            head_sha="sha2",
+            contexts=[_check_run("ci", conclusion="SUCCESS")],
+            comments=[_comment("ic1", author="alice", body="Please add a regression test for null model.")],
+        )
+        self.now += 60_000
+        r3 = self._run_pass(pr_payload=pr_after_push, sent=sent)
+        self.assertEqual(r3["results"][0]["action"], "green")
+        self.assertEqual(len(sent), 1)
+
+        # 4. Commenter edits ic1 with a new request (updatedAt changes) -> re-triggers cleanly!
+        pr_after_edit = _make_pr_payload(
+            head_sha="sha2",
+            contexts=[_check_run("ci", conclusion="SUCCESS")],
+            comments=[
+                _comment(
+                    "ic1",
+                    author="alice",
+                    body="Please add a regression test for null model AND update the README.",
+                    created_at="2026-12-09T23:00:00Z",
+                    updated_at="2026-12-09T23:10:00Z",
+                )
+            ],
+        )
+        self.now += 30_000
+        r4 = self._run_pass(pr_payload=pr_after_edit, sent=sent)
+        self.assertEqual(r4["results"][0]["action"], "notified")
+        self.assertEqual(len(sent), 2)
+        self.assertIn("update the README", sent[1][1])
+
+    def test_human_comment_triggers_even_while_ci_is_pending(self) -> None:
+        sent: list[tuple[str, str]] = []
+        pr = _make_pr_payload(
+            head_sha="sha-pend",
+            contexts=[_check_run("unit-tests", status="IN_PROGRESS", conclusion="")],
+            comments=[_comment("ic-urgent", author="anilmuppalla", body="/herdr also update the Linear ticket")],
+        )
+        r = self._run_pass(pr_payload=pr, sent=sent)
+        self.assertEqual(r["results"][0]["action"], "notified")
+        self.assertEqual(len(sent), 1)
+        self.assertIn("owner command", sent[0][1])
 
 
 if __name__ == "__main__":

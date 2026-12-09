@@ -32,7 +32,7 @@ export default class Prs extends View {
     // "prs-v2": entries saved under "prs" counted links from tool output as referenced.
     this.prs = load("prs-v2"); // space id -> { url: { kind: "created" | "referenced", agent } }, oldest first
     this.info = load("info"); // url -> { title, state, at }
-    this.watchStatus = { enabled: true, watch_reviews: true, watches: [] };
+    this.watchStatus = { enabled: true, watch_reviews: true, watch_comments: true, watches: [] };
     this.busyKeys = new Set();
     this.checkingAll = false;
     if (checking()) return;
@@ -209,6 +209,7 @@ export default class Prs extends View {
     if (space && space.id !== this.scanned) this.refresh(cx);
     const watches = (this.watchStatus?.watches ?? []).filter((w) => w.state !== "closed");
     const watchEnabled = this.watchStatus?.enabled !== false;
+    const commentsEnabled = this.watchStatus?.watch_comments !== false;
     // Newest first: entries are stored in the order the conversations reached them.
     const all = Object.entries(this.prs[space?.id] ?? {}).reverse().filter(([url]) => this.info[url]?.state !== "MERGED");
     const created = all.filter(([, pr]) => pr.kind === "created"), referenced = all.filter(([, pr]) => pr.kind === "referenced");
@@ -228,9 +229,15 @@ export default class Prs extends View {
         .child(div().id("pr-watch-toggle").flex_none().px(7).h(22).rounded(5).cursor_pointer()
           .bg((watchEnabled ? t.ansi2 : t.dim) + "22")
           .text_size(10.5).font_medium().text_color(watchEnabled ? t.ansi2 : t.dim)
-          .flex().items_center().tooltip(watchEnabled ? "Pause automatic PR CI watching" : "Enable automatic PR CI watching")
+          .flex().items_center().tooltip(watchEnabled ? "Pause automatic PR CI & comment watching" : "Enable automatic PR CI & comment watching")
           .on_click((_e, cx) => this.runWatchCmd("toggle", [watchEnabled ? "disable" : "enable"], cx, "PR watch toggle failed"))
-          .child(watchEnabled ? "CI Watch: On" : "CI Watch: Off"))
+          .child(watchEnabled ? "Watch: On" : "Watch: Off"))
+        .child(div().id("pr-watch-comments").flex_none().px(7).h(22).rounded(5).cursor_pointer()
+          .bg((commentsEnabled ? t.accent : t.dim) + "1f")
+          .text_size(10.5).font_medium().text_color(commentsEnabled ? t.accent : t.dim)
+          .flex().items_center().tooltip(commentsEnabled ? "Watching PR comments for follow-on actions (click to pause)" : "PR comment actions paused (click to enable)")
+          .on_click((_e, cx) => this.runWatchCmd("comments", ["comments", commentsEnabled ? "off" : "on"], cx, "PR comments toggle failed"))
+          .child(commentsEnabled ? "Comments: On" : "Comments: Off"))
         .child(div().id("pr-watch-run").flex_none().px(7).h(22).rounded(5).border_1().border_color(t.border)
           .text_size(10.5).text_color(t.muted).flex().items_center().cursor_pointer()
           .hover((s) => s.bg(t.hover).text_color(t.foreground))

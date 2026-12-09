@@ -1483,6 +1483,7 @@ def main(argv: list[str] | None = None) -> None:
     p_pr_run.add_argument("--pr", default=None, help="Restrict to a single PR (number or owner/repo#number)")
     p_pr_run.add_argument("--terminal", default=None, help="Restrict to a single live terminal address")
     p_pr_run.add_argument("--no-reviews", action="store_true", help="Only watch CI checks and merge conflicts (skip review threads)")
+    p_pr_run.add_argument("--no-comments", action="store_true", help="Skip PR conversation and review summary comments")
     p_pr_run.add_argument("--watch-drafts", action="store_true", help="Also auto-notify on draft PRs")
     p_pr_run.add_argument("--quiet", action="store_true", help="Suppress JSON stdout (keep log lines)")
 
@@ -1503,6 +1504,9 @@ def main(argv: list[str] | None = None) -> None:
 
     p_pr_rev = pr_sub.add_parser("reviews", help="Toggle watching Bugbot/Talos/review threads globally")
     p_pr_rev.add_argument("mode", choices=["on", "off"])
+
+    p_pr_com = pr_sub.add_parser("comments", help="Toggle watching PR conversation & review comments globally")
+    p_pr_com.add_argument("mode", choices=["on", "off"])
 
     args = p.parse_args(argv)
     store = Store()
@@ -1543,6 +1547,7 @@ def main(argv: list[str] | None = None) -> None:
                 pr_filter=args.pr,
                 terminal_filter=args.terminal,
                 watch_reviews=False if args.no_reviews else None,
+                watch_comments=False if args.no_comments else None,
                 watch_drafts=args.watch_drafts,
                 list_terminals=hc_ls,
                 lookup_terminal=hc_get,
@@ -1576,6 +1581,9 @@ def main(argv: list[str] | None = None) -> None:
         elif pr_cmd == "reviews":
             store.set_meta("pr_watch_reviews", "1" if args.mode == "on" else "0")
             print(json.dumps({"watch_reviews": args.mode == "on"}))
+        elif pr_cmd == "comments":
+            store.set_meta("pr_watch_comments", "1" if args.mode == "on" else "0")
+            print(json.dumps({"watch_comments": args.mode == "on"}))
 
 
 if __name__ == "__main__":
