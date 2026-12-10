@@ -250,7 +250,7 @@ export default class Agents extends View {
   agentMenu(t) {
     const id = this.convo;
     const kind = props().agentMenu.kind;
-    const note = !kind ? "Only for Claude and Codex on this machine" : id === undefined ? "Looking\u2026" : id ?? "Couldn't find it";
+    const note = !kind ? "Only for Claude, Codex and Cursor on this machine" : id === undefined ? "Looking\u2026" : id ?? "Couldn't find it";
     const folder = this.folder ?? agentFolder(props().agentMenu.address);
     return v_flex()
       .w_full()
