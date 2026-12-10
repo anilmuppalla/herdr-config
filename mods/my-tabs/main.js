@@ -1,6 +1,6 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
-import { spaces, panes, run, openOverlay, theme, window, shared, setShared, layout, settings, terminals, props } from "herdr";
+import { spaces, panes, run, openOverlay, theme, window, shared, setShared, layout, settings, terminals, props, nextCommand, checking } from "herdr";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -67,10 +67,23 @@ function closePanel() {
 }
 
 export default class Tabs extends View {
-  init() {
+  init(_props, cx) {
     this.pressed = null;
     this.scroll = ScrollHandle.new();
     this.headScroll = ScrollHandle.new();
+    // my-tabs.new-tab (cmd-t): a terminal tab in the space's own folder. Plain tab.new starts
+    // where the focused pane is, which may be an agent's worktree. Only the tab bar copy listens.
+    if (checking() || props()?.part) return;
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const c = await nextCommand();
+        cx.notify(); // ends this loop if a newer build replaced this copy
+        if (c === "new-tab") {
+          const space = spaces().find((s) => s.active);
+          run("tab.new", { space: space?.id, ...(space?.folder ? { folder: space.folder } : {}) });
+        }
+      }
+    });
   }
 
   // The panel buttons at the top of the right sidebar: a row with labels when it is open,

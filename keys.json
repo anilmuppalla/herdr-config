@@ -3,7 +3,7 @@
     "cmd-q": "app.quit",
     "cmd-h": "app.hide",
     "cmd-alt-h": "app.hide_others",
-    "cmd-t": "tab.new",
+    "cmd-t": "my-tabs.new-tab",
     "cmd-w": "tab.close",
     "cmd-shift-t": "my-reopen.reopen",
     "ctrl-tab": "tab.next",
