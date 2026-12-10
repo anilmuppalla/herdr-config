@@ -16,6 +16,90 @@ function sessionTerminal() {
   return [f.terminal, ...inTab].find((address) => address && hasSession(address)) ?? null;
 }
 
+const FENCE = /^ {0,3}(`{3,}|~{3,})/;
+const DELIM_CELL = /^:?-+:?$/;
+
+/** A table row's cells: outer pipes dropped, split on unescaped pipes, `\|` kept as `|`. */
+function splitRow(line) {
+  let s = line.trim();
+  if (s.startsWith("|")) s = s.slice(1);
+  if (s.endsWith("|") && !s.endsWith("\\|")) s = s.slice(0, -1);
+  const cells = [];
+  let cell = "";
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === "\\" && s[i + 1] === "|") { cell += "|"; i++; }
+    else if (s[i] === "|") { cells.push(cell.trim()); cell = ""; }
+    else cell += s[i];
+  }
+  cells.push(cell.trim());
+  return cells;
+}
+
+/** The column alignments if `line` is a table's delimiter row for `count` columns, else null. */
+function delimiter(line, count) {
+  if (!line?.includes("|")) return null;
+  const cells = splitRow(line);
+  if (cells.length !== count || !cells.every((c) => DELIM_CELL.test(c))) return null;
+  return cells.map((c) => c.endsWith(":") ? (c.startsWith(":") ? "center" : "right") : "left");
+}
+
+/**
+ * Splits Markdown into text parts and tables, so each table cell can be its own
+ * TextView and a selection stays inside one cell. Tables in code fences stay text.
+ */
+function parts(markdown) {
+  const lines = markdown.split("\n");
+  const out = [];
+  let text = [];
+  let fence = null;
+  const flush = () => {
+    const md = text.join("\n").trim();
+    if (md) out.push({ md });
+    text = [];
+  };
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const open = line.match(FENCE);
+    if (fence) { if (open && open[1][0] === fence[0] && open[1].length >= fence.length) fence = null; }
+    else if (open) fence = open[1];
+    else if (line.includes("|") && !/^ {4}/.test(line)) {
+      const header = splitRow(line);
+      const align = delimiter(lines[i + 1], header.length);
+      if (align) {
+        const rows = [header];
+        i += 2;
+        for (; i < lines.length && lines[i].trim() && lines[i].includes("|"); i++) {
+          const row = splitRow(lines[i]).slice(0, header.length);
+          while (row.length < header.length) row.push("");
+          rows.push(row);
+        }
+        i--;
+        flush();
+        out.push({ align, rows });
+        continue;
+      }
+    }
+    text.push(line);
+  }
+  flush();
+  return out;
+}
+
+/** A table drawn as a grid of cells, each its own selectable TextView. */
+function table({ align, rows }, id, t) {
+  // Columns share the width by their longest cell, within limits.
+  const weight = align.map((_, c) => Math.min(40, Math.max(4, ...rows.map((r) => r[c].length))));
+  return v_flex().w_full().border(1).border_color(t.border).rounded(6).overflow_hidden()
+    .children(rows.map((row, r) => h_flex().w_full().items_stretch()
+      .when(r === 0, (el) => el.bg(t.raised).font_semibold())
+      .when(r > 0, (el) => el.border_t(1).border_color(t.border))
+      .children(row.map((cell, c) => div().flex_basis(0).flex_grow(weight[c]).min_w(0).px(10).py(6)
+        .when(c > 0, (el) => el.border_l(1).border_color(t.border))
+        .when(align[c] === "right", (el) => el.text_right())
+        .when(align[c] === "center", (el) => el.text_center())
+        .child(TextView.markdown(`${id}-r${r}-c${c}`, cell).selectable(true))))));
+}
+
 export default class MdView extends View {
   init(_props, cx) {
     this.replies = [];
@@ -88,8 +172,11 @@ export default class MdView extends View {
         .text_size(13).text_color(t.muted).child(reply.question));
     }
     if (reply) {
-      page.child(div().text_size(14).text_color(t.foreground)
-        .child(TextView.markdown(`md-reply-${this.index}-${reply.text.length}`, reply.text).selectable(true)));
+      const id = `md-reply-${this.index}-${reply.text.length}`;
+      page.child(v_flex().gap(12).text_size(14).text_color(t.foreground)
+        .children(parts(reply.text).map((part, i) => part.md !== undefined
+          ? TextView.markdown(`${id}-p${i}`, part.md).selectable(true)
+          : table(part, `${id}-p${i}`, t))));
     }
 
     return v_flex().id("my-md-view").track_focus(this.handle).size_full().bg(t.popover)
