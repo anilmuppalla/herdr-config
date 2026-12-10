@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { claudeSessions, snapshot, closedTabs, reopenCommand } from "./reopen.js";
+import { agentSessions, snapshot, closedTabs, reopenCommand } from "./reopen.js";
 
 const spaces = [
   { id: "sp1", name: "research", named: true, folder: "", machine: null, tabs: [
@@ -18,20 +18,20 @@ const panes = [
   { pane: "p5", tab: "tb4", terminal: null, mod: "board" },
 ];
 
-test("claudeSessions keeps labels only on terminals running Claude now", () => {
+test("agentSessions keeps labels only on terminals running an agent now", () => {
   const agents = [{ address: "t2", app: "claude-code", program: { key: "claude" } }, { address: "t4", app: "codex", program: { key: "codex" } }];
   const terms = [
     { address: "t1", labels: { "claude.session": "old" } }, // Claude exited: shell only
     { address: "t2", labels: { "claude.session": "abc" } },
     { address: "t4", labels: {} },
   ];
-  assert.deepEqual(claudeSessions(agents, terms), { t2: "abc" });
+  assert.deepEqual(agentSessions(agents, terms), { t2: { kind: "claude", id: "abc" } });
 });
 
 test("snapshot keeps this machine's terminal tabs, resuming the first Claude pane in its folder", () => {
-  assert.deepEqual(snapshot(spaces, panes, { t2: "abc" }), {
-    tb1: { space: "sp1", spaceLabel: "research", spaceName: "research", name: "notes", folder: "/r/sub", session: "abc" },
-    tb2: { space: "sp1", spaceLabel: "research", spaceName: "research", name: null, folder: "/x", session: null },
+  assert.deepEqual(snapshot(spaces, panes, { t2: { kind: "claude", id: "abc" } }), {
+    tb1: { space: "sp1", spaceLabel: "research", spaceName: "research", name: "notes", folder: "/r/sub", session: "abc", agent: "claude" },
+    tb2: { space: "sp1", spaceLabel: "research", spaceName: "research", name: null, folder: "/x", session: null, agent: null },
   });
   assert.equal(snapshot(spaces, panes, {}).tb1.folder, "/r");
 });

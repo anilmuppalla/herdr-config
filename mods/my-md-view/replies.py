@@ -1,30 +1,25 @@
 """Print a coding agent session's replies as JSON for the my-md-view mod.
 
-Usage: replies.py <session id> [known size]
-Finds the session's transcript (Claude Code, cursor-agent or Codex) by its id and prints
-{"path", "size", "replies": [{"question", "text"}]}. A reply is a message the agent
-wrote to the person and then stopped: thinking and progress notes written between tool
-calls are left out. `question` is the prompt the reply answers: what the person typed,
+Usage: replies.py <terminal> [known stamp]
+Finds the session of the agent in a Herdr terminal (Claude Code, cursor-agent or Codex)
+through lib/agent_session.py and prints {"path", "stamp", "replies": [{"question", "text"}]}.
+A reply is a message the agent wrote to the person and then stopped: thinking and progress
+notes written between tool calls are left out. `question` is the prompt the reply answers: what the person typed,
 plus anything they sent while the agent worked, or their answer to the agent's question.
-When the file still has the known size it prints only {"path", "size"}, so the mod can
-poll cheaply. Prints {"error"} when no transcript has that id.
+`stamp` is the transcript's path and size: when it is still the known stamp it prints only
+{"path", "stamp"}, so the mod can poll cheaply, and a new session (after /clear, resume or a
+new chat) never passes for the old one. Prints {"error"} when the terminal has no session.
 """
 
-import glob
 import json
 import os
 import re
 import sqlite3
 import sys
 
-# Where each agent keeps a session's transcript. cursor-agent writes to the Claude folder
-# when it runs a Claude model, and to its own folder otherwise.
-PATTERNS = (
-    "~/.claude/projects/*/{id}.jsonl",
-    "~/.cursor/projects/*/agent-transcripts/{id}/{id}.jsonl",
-    "~/.codex/sessions/*/*/*/rollout-*-{id}.jsonl",
-)
-CURSOR_STORE = "~/.cursor/chats/*/{id}/store.db"
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "lib"))
+import agent_session  # noqa: E402
+
 TEXT_TYPES = ("text", "input_text", "output_text")
 # Tool calls that hand the turn back to the person, so the text before them is a reply.
 ASK_TOOLS = ("AskQuestion",)
@@ -32,14 +27,7 @@ USER_QUERY = re.compile(r"<user_query>\s*(.*?)\s*</user_query>", re.DOTALL)
 ASK_ANSWER = re.compile(r"^(User questions responses:|Question [^:\n]*:)\s*", re.MULTILINE)
 
 
-def find_transcript(session):
-    if not re.fullmatch(r"[A-Za-z0-9-]+", session):
-        return None
-    found = [p for pattern in PATTERNS for p in glob.glob(os.path.expanduser(pattern.format(id=session)))]
-    return max(found, key=os.path.getmtime) if found else None
-
-
-def cursor_store(session):
+def cursor_store(store):
     """What Cursor's transcript leaves out, read from the session's chat store.
 
     The transcript writes the agent's thinking and its answer as one text, and drops the
@@ -47,12 +35,11 @@ def cursor_store(session):
     text, longest first, and the person's answer keyed by the reply that asked. None when
     the store can't be read; the transcript is then used as it is.
     """
-    found = glob.glob(os.path.expanduser(CURSOR_STORE.format(id=session)))
-    if not found:
+    if not store:
         return None
     thinking, asked, results = set(), {}, {}
     try:
-        con = sqlite3.connect(f"file:{found[0]}?mode=ro", uri=True, timeout=2)
+        con = sqlite3.connect(f"file:{store}?mode=ro", uri=True, timeout=2)
         for (data,) in con.execute("select data from blobs"):
             try:
                 blob = json.loads(data)
@@ -134,8 +121,8 @@ def sent_mid_turn(row):
     return ""
 
 
-def replies(path, session):
-    store = cursor_store(session) if "/.cursor/" in path else None
+def replies(path, cursor=None):
+    store = cursor_store(cursor)
     out, question = [], None
     with open(path) as f:
         for line in f:
@@ -168,15 +155,15 @@ def replies(path, session):
 
 
 def main():
-    session = sys.argv[1]
-    path = find_transcript(session)
-    if not path:
-        print(json.dumps({"error": "No transcript found for this session yet."}))
+    found = agent_session.session(sys.argv[1])
+    path = (found or {}).get("transcript")
+    if not path or not os.path.exists(path):
+        print(json.dumps({"error": "No agent session in this terminal yet." if not found else "No transcript for this session yet."}))
         return
-    size = str(os.path.getsize(path))
-    result = {"path": path, "size": size}
-    if len(sys.argv) < 3 or sys.argv[2] != size:
-        result["replies"] = replies(path, session)
+    stamp = f"{path}:{os.path.getsize(path)}"
+    result = {"path": path, "stamp": stamp}
+    if len(sys.argv) < 3 or sys.argv[2] != stamp:
+        result["replies"] = replies(path, found.get("store"))
     print(json.dumps(result))
 
 

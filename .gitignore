@@ -16,6 +16,8 @@
 !/orchestrator/
 !/tasks/
 !/lib/
+!/evals/
+!/.githooks/
 # Written by Herdr on every start, or local junk
 gpui-kit.d.ts
 jsconfig.json

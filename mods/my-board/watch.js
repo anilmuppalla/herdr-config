@@ -222,8 +222,9 @@ export class Watcher {
           if (prev === "working" || prev === "blocked") {
             this.queue(`finished ${task.id} ${t} ${turn()} ${title}`);
             this.state.last[t] = "finished";
-            // Its answer, read from the Claude transcript in code; none if it can't be read.
-            if (sid ?? session?.session) this.write(`answer-${t}-${now}`, "answer", task.id, t, sid ?? session.session);
+            // Its answer, read from its session in code (store.py, any agent); none if it can't be read.
+            // With the session id the hook labelled, an answer from another session is never taken.
+            if (session) this.write(`answer-${t}-${now}`, "answer", task.id, t, ...(sid ? [sid] : []));
           } else if (prev !== "stale" && !task.needs && now - this.idleSince[t] > STALE_MS && now - (session?.started ?? 0) > START_GRACE_MS) {
             this.queue(`idle ${task.id} ${t} ${turn()} ${title} (${Math.round((now - this.idleSince[t]) / 60000)} min)`);
             this.state.last[t] = "stale";

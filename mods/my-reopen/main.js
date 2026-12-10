@@ -1,10 +1,10 @@
 // Remembers tabs as they close and reopens the last one on my-reopen.reopen
-// (cmd-shift-t). A Claude tab comes back as `claude --resume <session>`.
+// (cmd-shift-t). A Claude, Codex or Cursor tab comes back resuming its session.
 // Draws nothing: it sits in my-layout as an empty floating block.
 
 import { View } from "gpui-kit";
 import { spaces, panes, agents, terminals, machines, run, nextCommand, notify, checking } from "herdr";
-import { KEEP, claudeSessions, snapshot, closedTabs, reopenCommand } from "./reopen.js";
+import { KEEP, agentSessions, snapshot, closedTabs, reopenCommand } from "./reopen.js";
 
 const load = () => { try { return JSON.parse(localStorage.getItem("closed") ?? "[]"); } catch { return []; } };
 const save = (list) => { try { localStorage.setItem("closed", JSON.stringify(list)); } catch {} };
@@ -33,7 +33,7 @@ export default class Reopen extends View {
 
   render() {
     if (checking() || machines().find((m) => m.name === null)?.layout !== "ready") return "";
-    const now = snapshot(spaces(), panes(), claudeSessions(agents(), terminals()));
+    const now = snapshot(spaces(), panes(), agentSessions(agents(), terminals()));
     if (this.tabs) {
       const closed = closedTabs(this.tabs, spaces());
       if (closed.length) save([...load(), ...closed].slice(-KEEP));

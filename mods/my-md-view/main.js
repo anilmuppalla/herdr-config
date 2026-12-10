@@ -1,15 +1,21 @@
 // Shows the focused agent's replies as rendered Markdown, over the chat. Works for
 // Claude Code, cursor-agent and Codex. Open and close with mod.open {name: "my-md-view"}.
-// The session id comes from the terminal's `claude.session` label, which
-// ~/.claude/hooks/herdr-session-label.py sets for all three agents. replies.py finds and
-// reads that session's transcript, so only the replies' text reaches this script.
+// replies.py finds the terminal's session through lib/agent_session.py (from the agent's own
+// process) and reads its transcript, so only the replies' text reaches this script.
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, TextView } from "gpui-base";
-import { exec, props, theme, checking, focused, panes, terminals, closeOverlay, appHome } from "herdr";
+import { exec, props, theme, checking, focused, panes, agents, closeOverlay, appHome } from "herdr";
 
-/** The terminal to show: the focused one, else the first in its tab with a session. */
-function sessionTerminal() {
-  const hasSession = (address) => terminals().find((t) => t.address === address)?.labels?.["claude.session"];
+/** "claude", "codex", "cursor", or null for other agents. Same test as my-agents (mods can't import each other). */
+export function agentKind(a) {
+  const k = `${a.program?.key ?? ""} ${a.app ?? ""} ${a.agent ?? ""}`.toLowerCase();
+  return k.includes("claude") ? "claude" : k.includes("codex") ? "codex" : k.includes("cursor") ? "cursor" : null;
+}
+
+/** The terminal to show: the focused one, else the first Claude, Codex or Cursor agent in its
+ *  tab. Agents on other machines are left out: their sessions are not on this one. */
+export function sessionTerminal() {
+  const hasSession = (address) => !address.includes("/") && agents().some((a) => a.address === address && agentKind(a));
   const f = focused();
   if (!f) return null;
   const inTab = panes().filter((p) => p.tab === f.tab && p.terminal).map((p) => p.terminal);
@@ -105,8 +111,7 @@ export default class MdView extends View {
     this.replies = [];
     this.index = 0;
     this.message = null;
-    this.session = null;
-    this.size = "";
+    this.stamp = "";
     this.handle = cx.focus_handle();
     if (checking()) return;
     this.terminal = sessionTerminal();
@@ -118,24 +123,29 @@ export default class MdView extends View {
   }
 
   load(cx) {
+    // One read at a time, so an older read can never land after a newer one.
+    if (this.loading) return;
+    this.loading = true;
     cx.spawn(async (cx) => {
       try {
-        // Read the label each time: the session id changes on /clear, resume and a new chat.
-        const session = terminals().find((t) => t.address === this.terminal)?.labels?.["claude.session"] ?? "";
-        if (session !== this.session) { this.session = session; this.size = ""; }
+        // The session is found again each time: it changes on /clear, resume and a new chat,
+        // and the stamp (transcript path and size) then changes with it.
         const script = `${appHome()}/mods/my-md-view/replies.py`;
-        const out = await exec("python3", ["-I", script, session, this.size]);
+        const out = await exec("python3", ["-I", script, this.terminal, this.stamp]);
         if (out.code !== 0) throw new Error(out.stderr.trim().split("\n").pop());
-        const { size, replies, error } = JSON.parse(out.stdout);
+        const { path, stamp, replies, error } = JSON.parse(out.stdout);
         if (error) throw new Error(error);
-        this.size = size;
+        this.stamp = stamp;
         if (replies) {
-          const atEnd = this.index >= this.replies.length - 1;
+          // Another session (after /clear, resume or a new chat) opens on its last reply.
+          const atEnd = path !== this.path || this.index >= this.replies.length - 1;
+          this.path = path;
           this.replies = replies;
           if (atEnd) this.index = Math.max(0, replies.length - 1);
         }
         this.message = this.replies.length ? null : "No replies yet.";
-      } catch (e) { this.replies = []; this.size = ""; this.message = `${e.message ?? e}`; }
+      } catch (e) { this.replies = []; this.stamp = ""; this.message = `${e.message ?? e}`; }
+      finally { this.loading = false; }
       cx.notify();
     });
   }

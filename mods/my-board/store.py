@@ -9,8 +9,10 @@ Usage (the board mod runs these; each prints the whole board as JSON):
   python3 -I store.py set <task id> '<fields json>'          fields to merge; null removes one
   python3 -I store.py session <task id> '<session json>'     add an agent session to the card
   python3 -I store.py set-session <task id> <terminal> '<fields json>'
-  python3 -I store.py answer <task id> <terminal> <claude session id>
-                                  store the agent's last answer, read from its Claude transcript
+  python3 -I store.py answer <task id> <terminal> [<session id>]
+                                  store the agent's last answer, read from its session (Claude,
+                                  Codex or Cursor) through lib/agent_session.py; with a session
+                                  id, only an answer from that session
   python3 -I store.py follow-up <task id> <turn>   its agent is working again: a new turn, out of
                                   Done; a no-op unless the card is still on <turn>
   python3 -I store.py ready-to-merge <task id>     its code card's agent committed its change and the
@@ -35,17 +37,18 @@ drop an answer older than a board it already shows.
 from __future__ import annotations  # Herdr may run macOS's Python 3.9
 
 import fcntl
-import glob
 import json
 import os
 import sys
 import time
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "lib"))
+import agent_session  # noqa: E402
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 DIR = os.path.realpath(os.path.join(HERE, "..", "..", "data", "my-board"))
 FILE = os.path.join(DIR, "tasks.json")
 THREADS = os.path.join(DIR, "threads")
-PROJECTS = os.path.expanduser("~/.claude/projects")
 ANSWER_MAX = 6000
 MEMORY = os.path.join(DIR, "memory.jsonl")  # Anil's standing instructions to the orchestrator
 EXAMPLES = os.path.join(DIR, "examples.jsonl")  # Anil's manual space picks, newest last
@@ -321,50 +324,37 @@ def default_folder() -> str:
         return DEFAULT_FOLDER
 
 
-def last_answer(session_id: str) -> str | None:
-    """The text of the session's last assistant message, once the turn is written: None while
-    the newest prompt has no answer after it, or when the transcript can't be read."""
-    paths = glob.glob(os.path.join(PROJECTS, "*", f"{os.path.basename(session_id)}.jsonl"))
-    if not paths:
-        return None
-    rows = []
-    try:
-        with open(paths[0]) as f:
-            for line in f:
-                try:
-                    rows.append(json.loads(line))
-                except ValueError:
-                    pass
-    except OSError:
-        return None
-    answer, message_id = None, None
-    for r in rows:
-        if r.get("isSidechain"):
-            continue
-        content = (r.get("message") or {}).get("content")
-        if r.get("type") == "user":
-            # A typed prompt (not a tool result) starts a turn its answer must come after.
-            if isinstance(content, str) or any(c.get("type") == "text" for c in content or [] if isinstance(c, dict)):
-                answer, message_id = None, None
-        elif r.get("type") == "assistant" and isinstance(content, list):
-            text = "\n\n".join(c["text"] for c in content if isinstance(c, dict) and c.get("type") == "text" and c.get("text"))
-            if not text:
-                continue
-            mid = r["message"].get("id")
-            answer = answer + "\n\n" + text if mid and mid == message_id else text
-            message_id = mid
+def last_answer(events) -> str | None:
+    """The agent's last message to the person, from agent_session.events(): None while the
+    newest prompt has no answer after it. Text blocks with no tool call between them are one
+    message; a later message replaces an earlier one; progress notes don't count."""
+    answer, joining = None, False
+    for event in events:
+        if event["type"] != "text":
+            joining = False  # a tool call or result ends the message
+        elif event["role"] == "user":
+            answer, joining = None, False  # a prompt starts a turn its answer must come after
+        elif not event.get("final", True):
+            joining = False  # a progress note between steps is not the answer
+        elif event["text"].strip():
+            answer = answer + "\n\n" + event["text"] if joining and answer else event["text"]
+            joining = True
     return answer
 
 
-def store_answer(task_id: str, terminal: str, session_id: str, tries: int = 10) -> list[dict]:
-    """Waits a little for the turn's answer to reach the transcript, then puts it on the session."""
-    for i in range(tries):
-        text = last_answer(session_id)
+def store_answer(task_id: str, terminal: str, session_id: str = "", tries: int = 10) -> list[dict]:
+    """Waits a little for the turn's answer to reach the session, then puts it on the card's
+    session. With a session id, an answer from another session (after /clear or a resume) is
+    never taken."""
+    for _ in range(tries):
+        found = agent_session.session(terminal)
+        same = found and (not session_id or found["id"] == session_id)
+        text = last_answer(agent_session.events(found)) if same else None
         if text:
             break
         time.sleep(1)
     else:
-        raise KeyError(f"no answer in the transcript of {session_id}")
+        raise KeyError(f"no answer in the session of {terminal}")
     if len(text) > ANSWER_MAX:
         text = text[:ANSWER_MAX].rstrip() + f"\n\n*Trimmed: the full answer is {len(text)} characters; open the session to read it.*"
     return set_session(task_id, terminal, {"answer": text, "answer_at": int(time.time() * 1000)})
@@ -383,7 +373,7 @@ def main(argv: list[str]) -> None:
         tasks = add_session(rest[0], json.loads(rest[1]))
     elif cmd == "set-session" and len(rest) == 3:
         tasks = set_session(rest[0], rest[1], json.loads(rest[2]))
-    elif cmd == "answer" and len(rest) == 3:
+    elif cmd == "answer" and len(rest) in (2, 3):
         tasks = store_answer(*rest)
     elif cmd == "example" and len(rest) == 2:
         add_example(rest[0], rest[1])

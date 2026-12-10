@@ -1,0 +1,28 @@
+# Evals
+
+Every failure Anil reports, and every piece of feedback on how a mod behaves, becomes an eval
+here and a change that makes it pass. `evals/run` runs them all, and the pre-commit hook
+(`.githooks/pre-commit`) runs them on what is staged and blocks the commit while one fails.
+
+## Adding one
+
+1. Write the eval first. Start the file with the date and Anil's words, what went wrong, and
+   what passing means.
+2. Run it on the code as it is and watch it fail for the reason reported.
+3. Make the change, then run `evals/run` and see everything pass.
+
+Python evals are `evals/test_*.py`. JavaScript evals are `evals/*.test.mjs`. They load a mod
+under Node with fake `herdr` and `gpui` modules from `evals/harness/`: set the world
+(`reset({ spaces, panes, agents, terminals })`), run the mod, then read `world.runs` (app
+commands), `world.execs` (programs it ran) and `world.overlays`. `click(view.render(cx), id, cx)`
+clicks an element by its id. `evals/sessions.py` writes the same short session as Claude Code,
+Codex and Cursor each write it, so an eval can check that a script treats all three alike.
+
+## The evals
+
+| Eval | From |
+|---|---|
+| `new-terminal-in-space-folder.test.mjs` | A new terminal in `general-code` opened in a worktree, not `main` |
+| `three-agents.test.mjs`, `test_three_agents.py` | Mods must work with Claude Code, Codex and Cursor; the OPE-54 Cursor PRs were missing from the PRs panel |
+| `test_agent_code_in_one_place.py` | Mods each found sessions their own way and covered different agents |
+| `test_session_finder.py`, the review section of `three-agents.test.mjs` | Review findings on the shared session finder, the board, reopen and the reply viewer |

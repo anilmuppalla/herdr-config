@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# No commit goes in while an eval fails. Turned on by `git config core.hooksPath .githooks`.
+# The evals run on a copy of what is staged, so an unstaged fix can't hide a staged break.
+set -euo pipefail
+staged=$(mktemp -d "${TMPDIR:-/tmp}/herdr-evals.XXXXXX")
+trap 'rm -rf "$staged"' EXIT
+git checkout-index --all --prefix="$staged/"
+"$staged/evals/run"

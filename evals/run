@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Runs every eval, plus the mods' own tests. Each eval is a failure or piece of feedback that
+# must stay fixed (see evals/README.md). The pre-commit hook runs this.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+command -v node >/dev/null || { echo "evals: node is not on PATH" >&2; exit 1; }
+python3 -m unittest discover -s evals -p 'test_*.py'
+node --import ./evals/harness/register.mjs --test --test-reporter=dot evals/*.test.mjs mods/*/*.test.js

@@ -12,7 +12,9 @@ Its Python scripts import it:
         ...
 
 The session comes from the agent's own process, never from its folder, so two sessions in
-one folder don't mix up:
+one folder don't mix up. When the process can't be read (the agent exited, lsof can't see its
+files), it comes from the labels the agents' hook (~/.claude/hooks/herdr-session-label.py)
+writes on the terminal: `claude.session` for all three agents, `claude.transcript` when known.
   - Claude: ~/.claude/sessions/<pid>.json names the session.
   - Codex: the process holds its transcript open; each, sub-threads included, records the
     main thread's session_id.
@@ -20,13 +22,15 @@ one folder don't mix up:
     (or under CURSOR_CONFIG_DIR).
 
 events() yields what was said and done, in order, as dicts:
-  {"role": "user" | "assistant", "type": "text", "text"}
+  {"role": "user" | "assistant", "type": "text", "text", "final"}
+      final: False for a progress note the agent wrote between steps (Codex marks these)
   {"role": "assistant", "type": "tool_call", "call", "name", "command", "input"}
       command: the shell text of a shell call, else ""; input: the call's arguments
   {"role": "tool", "type": "tool_result", "call", "output"}
 Each also has "at": when it happened, in ms since 1970, or None when unknown.
-Cursor's transcript drops tool calls and results, so Cursor is read from its chat store,
-which has no times: its events get the time Cursor stamps on the latest prompt.
+Cursor's transcript drops tool results, so Cursor is read from its chat store, which has no
+times: its events get the time Cursor stamps on the latest prompt. Without the store, its
+transcript gives the text and tool calls.
 """
 
 from __future__ import annotations  # Herdr may run macOS's Python 3.9
@@ -79,12 +83,48 @@ def _newest(pattern: str) -> str | None:
     return max(found, key=os.path.getmtime) if found else None
 
 
-def session(terminal: str) -> dict | None:
-    """The agent session running in a Herdr terminal on this machine, or None."""
-    try:
-        info = json.loads(_run(["hc", "get", terminal, "--json"]) or "null") or {}
-    except ValueError:
+def _kind_of(transcript: str) -> str:
+    return "codex" if "/rollout-" in transcript else "cursor" if "/agent-transcripts/" in transcript else "claude"
+
+
+def _by_id(sid: str, transcript: str | None = None) -> dict | None:
+    """A session found from its id (and transcript, when known) alone."""
+    if not re.fullmatch(r"[A-Za-z0-9-]+", sid or ""):
         return None
+    if not (transcript and os.path.exists(transcript)):
+        found = [p for pattern in (f"{HOME}/.claude/projects/*/{sid}.jsonl",
+                                   f"{HOME}/.cursor/projects/*/agent-transcripts/{sid}/{sid}.jsonl",
+                                   f"{HOME}/.codex/sessions/*/*/*/rollout-*-{sid}.jsonl") for p in glob.glob(pattern)]
+        transcript = max(found, key=os.path.getmtime) if found else None
+    if not transcript:
+        return None
+    kind = _kind_of(transcript)
+    store = _newest(f"{HOME}/.cursor/chats/*/{sid}/store.db") if kind == "cursor" else None
+    return {"kind": kind, "id": sid, "transcript": transcript, "store": store}
+
+
+def _first_session_id(path: str) -> str | None:
+    """The main session_id a Codex transcript records in its first lines."""
+    try:
+        with open(path, errors="replace") as f:
+            for _ in range(5):
+                line = f.readline()
+                if not line:
+                    break
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                # A sub-thread's transcript also records the main thread's session_id.
+                sid = (row.get("payload") or {}).get("session_id") if row.get("type") == "session_meta" else None
+                if isinstance(sid, str) and sid:
+                    return sid
+    except OSError:
+        pass
+    return None
+
+
+def _from_process(info: dict) -> dict | None:
     foreground = info.get("foreground") or {}
     # The agent's status report names it; before its first report, its program does.
     program = os.path.basename((foreground.get("argv") or [""])[0])
@@ -97,11 +137,7 @@ def session(terminal: str) -> dict | None:
             with open(f"{HOME}/.claude/sessions/{pid}.json") as f:
                 sid = json.load(f)["sessionId"]
         except (OSError, ValueError, KeyError, TypeError):
-            # No session file there (say, CLAUDE_CONFIG_DIR moves it): the labels Claude's
-            # SessionStart hook puts on the terminal (~/.claude/hooks/herdr-session-label.py).
-            labels = info.get("labels") or {}
-            sid, transcript = labels.get("claude.session"), labels.get("claude.transcript")
-            return {"kind": kind, "id": sid, "transcript": transcript, "store": None} if sid and transcript else None
+            return None
         return {"kind": kind, "id": sid, "transcript": _newest(f"{HOME}/.claude/projects/*/{sid}.jsonl"), "store": None}
     open_files = [line[1:] for line in _run(["lsof", "-p", str(pid), "-Fn"]).splitlines() if line.startswith("n")]
     if kind == "cursor":
@@ -114,18 +150,25 @@ def session(terminal: str) -> dict | None:
         transcript = _newest(f"{config}/projects/*/agent-transcripts/{sid}/{sid}.jsonl")
         return {"kind": kind, "id": sid, "transcript": transcript, "store": store}
     held = next((p for p in open_files if re.search(r"/rollout-[^/]*\.jsonl$", p)), None)
-    if not held:
+    sid = held and _first_session_id(held)
+    if not sid:
         return None
-    try:
-        with open(held, errors="replace") as f:
-            head = re.search(r'"session_id":"([^"]+)"', f.readline() + f.readline())
-    except OSError:
-        return None
-    if not head:
-        return None
-    sid = head.group(1)
     transcript = _newest(f"{HOME}/.codex/sessions/*/*/*/rollout-*-{sid}.jsonl") or held
     return {"kind": kind, "id": sid, "transcript": transcript, "store": None}
+
+
+def session(terminal: str) -> dict | None:
+    """The agent session running in a Herdr terminal on this machine (or, when its process
+    can't be read, the one its labels name), or None."""
+    try:
+        info = json.loads(_run(["hc", "get", terminal, "--json"]) or "null") or {}
+    except ValueError:
+        return None
+    found = _from_process(info)
+    if found:
+        return found
+    labels = info.get("labels") or {}
+    return _by_id(labels.get("claude.session"), labels.get("claude.transcript"))
 
 
 def _text(value) -> str:
@@ -147,17 +190,18 @@ def _claude(path: str):
             except ValueError:
                 continue
             role = row.get("type")
-            if role not in ("user", "assistant") or row.get("isMeta"):
+            # Sidechain rows are a subagent's conversation, not this session's.
+            if role not in ("user", "assistant") or row.get("isMeta") or row.get("isSidechain"):
                 continue
             at = _iso_ms(row.get("timestamp"))
             content = (row.get("message") or {}).get("content")
             for block in content if isinstance(content, list) else [content]:
                 if isinstance(block, str):
-                    yield {"role": role, "type": "text", "text": block, "at": at}
+                    yield {"role": role, "type": "text", "text": block, "final": True, "at": at}
                 elif not isinstance(block, dict):
                     continue
                 elif block.get("type") == "text":
-                    yield {"role": role, "type": "text", "text": block.get("text") or "", "at": at}
+                    yield {"role": role, "type": "text", "text": block.get("text") or "", "final": True, "at": at}
                 elif block.get("type") == "tool_use":
                     args = block.get("input") or {}
                     command = args.get("command") if block.get("name") == "Bash" else ""
@@ -179,7 +223,8 @@ def _codex(path: str):
                 for block in payload.get("content") or []:
                     text = block.get("text") if isinstance(block, dict) else None
                     if text and not INJECTED.match(text):
-                        yield {"role": payload["role"], "type": "text", "text": text, "at": at}
+                        final = payload.get("phase") != "commentary"
+                        yield {"role": payload["role"], "type": "text", "text": text, "final": final, "at": at}
             elif payload.get("type") == "item_completed" and (payload.get("item") or {}).get("type") == "CommandExecution":
                 item = payload["item"]
                 command = item.get("command")
@@ -216,7 +261,7 @@ def _cursor(store: str):
                     if not query:
                         continue
                     text = query.group(1)
-                yield {"role": role, "type": "text", "text": text, "at": at}
+                yield {"role": role, "type": "text", "text": text, "final": True, "at": at}
             elif kind == "tool-call":
                 args = part.get("args") or {}
                 command = args.get("command") if part.get("toolName") == "Shell" else ""
@@ -225,12 +270,40 @@ def _cursor(store: str):
                 yield {"role": "tool", "type": "tool_result", "call": part.get("toolCallId"), "output": _text(part.get("result")), "at": at}
 
 
+def _cursor_transcript(path: str):
+    """Cursor's transcript, when its chat store can't be read: text and tool calls, no results."""
+    with open(path, errors="replace") as f:
+        for line in f:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            role = row.get("role")
+            for block in (row.get("message") or {}).get("content") or []:
+                if not isinstance(block, dict) or role not in ("user", "assistant"):
+                    continue
+                if block.get("type") == "text":
+                    text = block.get("text") or ""
+                    if role == "user":
+                        query = USER_QUERY.search(text)
+                        if not query:
+                            continue
+                        text = query.group(1)
+                    yield {"role": role, "type": "text", "text": text, "final": True, "at": None}
+                elif block.get("type") == "tool_use":
+                    args = block.get("input") or {}
+                    command = args.get("command") if block.get("name") == "Shell" else ""
+                    yield {"role": "assistant", "type": "tool_call", "call": None, "name": block.get("name"), "command": command or "", "input": args, "at": None}
+
+
 def events(found: dict | None):
     """What was said and done in a session from session(), in order. Empty when unreadable."""
     if not found:
         return
-    if found["kind"] == "cursor":
+    if found["kind"] == "cursor" and found.get("store"):
         yield from _cursor(found["store"])
+    elif found["kind"] == "cursor" and found.get("transcript"):
+        yield from _cursor_transcript(found["transcript"])
     elif found["transcript"]:
         yield from (_claude if found["kind"] == "claude" else _codex)(found["transcript"])
 

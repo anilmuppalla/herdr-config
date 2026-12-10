@@ -128,9 +128,10 @@ const kidStatus = (k, listed) => {
   const s = k.status;
   return s === "error" ? "blocked" : s === "done" ? "idle" : s;
 };
-const agentKind = (a) => {
+/** "claude", "codex", "cursor", or null for other agents. Same test as my-agents (mods can't import each other). */
+export const agentKind = (a) => {
   const k = `${a.program?.key ?? ""} ${a.app ?? ""} ${a.agent ?? ""}`.toLowerCase();
-  return k.includes("claude") ? "claude" : k.includes("codex") ? "codex" : null;
+  return k.includes("claude") ? "claude" : k.includes("codex") ? "codex" : k.includes("cursor") ? "cursor" : null;
 };
 const SORT_ICON = { priority: "clock", grouped: "layers", recent: "monitor" };
 const sortId = () => (shared("agents.sort") in SORT_ICON ? shared("agents.sort") : "priority");
