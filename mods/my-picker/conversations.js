@@ -1,30 +1,25 @@
-// Finds and searches the transcripts of open Claude Code and Codex terminals on
-// this machine. Herdr's calls come in as `io` ({ exec, hc, readTextFile, home }),
-// so tests can run this on sample files in a temporary folder.
+// Finds and searches the transcripts of open Claude Code, Codex and Cursor terminals on
+// this machine. Herdr's calls come in as `io` ({ exec, session }), so tests can run this
+// on sample files in a temporary folder.
 
 import { listRows } from "./search.js";
 
-/** Only Codex transcripts modified in this many days are looked through. */
-export const CODEX_DAYS = 7;
 /** About how many characters a snippet shows after the match. */
 export const SNIPPET_CHARS = 70;
 
-/** "claude", "codex", or null for other agents. */
+/** "claude", "codex", "cursor", or null for other agents. */
 export function agentKind(a) {
   const k = `${a.program?.key ?? ""} ${a.app ?? ""}`.toLowerCase();
-  return k.includes("claude") ? "claude" : k.includes("codex") ? "codex" : null;
+  return k.includes("claude") ? "claude" : k.includes("codex") ? "codex" : k.includes("cursor") ? "cursor" : null;
 }
 
-/** The Claude and Codex terminals on this machine in tabs that match `query` on no field. */
+/** The agent terminals on this machine in tabs that match `query` on no field. */
 export function searchTargets(data, query) {
   const matched = new Set(listRows(data, query).filter((r) => r.kind === "ctx").map((r) => r.ctx.id));
   const remote = new Set(data.spaces.filter((w) => w.machine).map((w) => w.id));
   const kept = data.agents.filter((a) => agentKind(a) && !matched.has(a.tab) && !remote.has(a.space));
   return kept.map((a) => ({ tab: a.tab, address: a.address, kind: agentKind(a), cwd: data.panes.find((p) => p.pane === a.pane)?.cwd ?? null }));
 }
-
-/** Claude Code's folder under ~/.claude/projects for a working folder. */
-export const projectDir = (cwd) => cwd.replace(/[^a-zA-Z0-9]/g, "-");
 
 // A command's output, or "" when it can't run.
 async function out(io, cmd, args) {
@@ -34,40 +29,15 @@ async function out(io, cmd, args) {
     return "";
   }
 }
-const lines = (s) => s.split("\n").filter(Boolean);
 
-/** A terminal's transcript ({ address, kind, cwd }), or null. Claude: through
- *  its process's ~/.claude/sessions/<pid>.json; without one (and for Codex),
- *  the most recently modified transcript started in the terminal's folder. */
-export async function findTranscript(io, t, cache = {}) {
-  const home = io.home();
-  if (t.kind === "claude") {
-    try {
-      const pid = JSON.parse((await io.hc(["get", t.address, "--json"])).stdout)?.foreground?.pid;
-      const s = pid ? JSON.parse((await io.readTextFile(`${home}/.claude/sessions/${pid}.json`)) ?? "null") : null;
-      if (s?.sessionId) return `${home}/.claude/projects/${projectDir(s.cwd ?? t.cwd ?? "")}/${s.sessionId}.jsonl`;
-    } catch {}
-    if (!t.cwd) return null;
-    const dir = `${home}/.claude/projects/${projectDir(t.cwd)}`;
-    const name = lines(await out(io, "ls", ["-t", dir])).find((n) => n.endsWith(".jsonl"));
-    return name ? `${dir}/${name}` : null;
+/** A terminal's transcript ({ address }), or null. lib/agent_session.py finds it from the
+ *  agent's own process (io.session), so two sessions in one folder don't mix up. */
+export async function findTranscript(io, t) {
+  try {
+    return (await io.session(t.address))?.transcript ?? null;
+  } catch {
+    return null;
   }
-  if (!t.cwd) return null;
-  cache.codex ??= codexIndex(io, home);
-  return (await cache.codex).find((x) => x.cwd === t.cwd)?.file ?? null;
-}
-
-// Recent Codex transcripts, newest first, each with the folder in its first "cwd".
-async function codexIndex(io, home) {
-  const find = [`${home}/.codex/sessions`, "-name", "rollout-*.jsonl", "-mtime", `-${CODEX_DAYS}`, "-exec", "ls", "-t", "{}", "+"];
-  const files = lines(await out(io, "find", find));
-  if (!files.length) return [];
-  const cwds = new Map();
-  for (const l of lines(await out(io, "grep", ["-m1", "-o", "-H", '"cwd":"[^"]*"', ...files]))) {
-    const at = l.indexOf(':"cwd":"');
-    if (at > 0 && !cwds.has(l.slice(0, at))) cwds.set(l.slice(0, at), l.slice(at + 8, -1));
-  }
-  return files.map((file) => ({ file, cwd: cwds.get(file) }));
 }
 
 /** A short piece of `text` around the first word, without JSON escapes. */
@@ -79,12 +49,12 @@ export function snippet(text, ws) {
 
 // Prints a snippet around the first word when the user and assistant messages
 // in transcript $1 contain every word in $2 (lowercase, space-separated). Claude
-// lines carry "userType"; Codex messages are "response_item"s. Tool output,
-// injected instructions, reminders and base64 data (images, thinking
-// signatures, encrypted reasoning) are skipped.
-const MATCH = `LC_ALL=C grep -E '"userType":|"type":"response_item"' -- "$1" |
+// lines carry "userType"; Codex messages are "response_item"s; Cursor lines start
+// with their "role". Tool output, injected instructions, reminders and base64 data
+// (images, thinking signatures, encrypted reasoning) are skipped.
+const MATCH = `LC_ALL=C grep -E '"userType":|"type":"response_item"|^[{]"role":"(user|assistant)"' -- "$1" |
 LC_ALL=C grep -E '"type":"(user|assistant)"|"role":"(user|assistant)"' |
-LC_ALL=C grep -v -E '"toolUseResult"|"isMeta":true|# AGENTS\\.md instructions|<environment_context>|<system-reminder>' |
+LC_ALL=C grep -v -E '"toolUseResult"|"isMeta":true|# AGENTS\\.md instructions|<environment_context>|<system-reminder>|<user_info>' |
 LC_ALL=C awk -v ws="$2" 'BEGIN { n = split(ws, W, " ") }
 { gsub(/"(data|signature|encrypted_content)":"[^"]*"/, ""); l = tolower($0); for (i = 1; i <= n; i++) if (!(i in F) && (p = index(l, W[i]))) { F[i] = 1; if (i == 1) S = substr($0, p > 20 ? p - 20 : 1, ${SNIPPET_CHARS} + 20) }
   c = 0; for (i in F) c++; if (c == n) { print S; exit } }'`;
@@ -97,7 +67,7 @@ export async function searchConversations(io, targets, ws, cache = {}) {
   const tabsOf = new Map();
   await Promise.all(
     targets.map(async (t) => {
-      if (!cache.paths.has(t.address)) cache.paths.set(t.address, findTranscript(io, t, cache));
+      if (!cache.paths.has(t.address)) cache.paths.set(t.address, findTranscript(io, t));
       const path = await cache.paths.get(t.address);
       if (path) tabsOf.set(path, [...(tabsOf.get(path) ?? []), t.tab]);
     }),

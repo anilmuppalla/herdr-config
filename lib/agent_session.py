@@ -1,6 +1,8 @@
 """Find a Herdr terminal's coding agent session and read it, for Claude Code, Codex and Cursor.
 
-Mods can't import each other's JavaScript, so their Python scripts share this module:
+Mods can't import each other's JavaScript, so they share this module. A mod's JavaScript runs
+`python3 -I lib/agent_session.py <terminal>...`, which prints {"<terminal>": session or null}.
+Its Python scripts import it:
 
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "lib"))
     import agent_session
@@ -225,3 +227,9 @@ def events(found: dict | None):
         yield from _cursor(found["store"])
     elif found["transcript"]:
         yield from (_claude if found["kind"] == "claude" else _codex)(found["transcript"])
+
+
+if __name__ == "__main__":
+    import sys
+
+    print(json.dumps({terminal: session(terminal) for terminal in sys.argv[1:]}))

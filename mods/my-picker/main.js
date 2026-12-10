@@ -7,11 +7,16 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { agents, spaces, panes, terminals, run, exec, hc, readTextFile, home, theme, settings, props, closeOverlay, openOverlay, shared, setShared } from "herdr";
+import { agents, spaces, panes, terminals, run, exec, hc, appHome, theme, settings, props, closeOverlay, openOverlay, shared, setShared } from "herdr";
 import { words, listRows, picks, firstPick } from "./search.js";
 import { searchTargets, searchConversations } from "./conversations.js";
 
-const IO = { exec, hc, readTextFile, home };
+// lib/agent_session.py finds a terminal's agent session from its process.
+const SESSION = `${appHome()}/lib/agent_session.py`;
+const IO = {
+  exec,
+  session: async (address) => JSON.parse((await exec("python3", ["-I", SESSION, address], { timeout: 15000 })).stdout)[address],
+};
 /** How long typing must pause before conversations are searched. */
 const PAUSE_MS = 250;
 
