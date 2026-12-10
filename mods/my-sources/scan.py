@@ -1,4 +1,4 @@
-"""List links and artifact metadata from the Claude conversations of the given Herdr terminals.
+"""List links and artifact metadata from the agent conversations of the given Herdr terminals.
 
 Usage: python3 -I scan.py <terminal address>...
 Prints:
@@ -7,7 +7,8 @@ Prints:
     "artifacts": { "<artifact_id>": { "title": ..., "description": ... } }
   }
 Links come from user messages or assistant replies (not tool output or injected tags).
-GitHub PR links are left to the PRs panel.
+GitHub PR links are left to the PRs panel. Reads Claude Code, Codex and Cursor sessions
+through lib/agent_session.py.
 """
 
 from __future__ import annotations  # Herdr may run macOS's Python 3.9
@@ -15,10 +16,11 @@ from __future__ import annotations  # Herdr may run macOS's Python 3.9
 import json
 import os
 import re
-import subprocess
 import sys
-from datetime import datetime
 from pathlib import Path
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "lib"))
+import agent_session  # noqa: E402
 
 LINK = re.compile(r"https?://[^\s<>()\[\]{}\"'`|\\]+")
 MARKDOWN_LINK = re.compile(r"\[([^\]\n]{1,160})\]\((https?://[^\s)]+)\)")
@@ -88,16 +90,6 @@ def clean_snippet(line: str) -> str | None:
     return s
 
 
-def parse_timestamp(ts: str | None) -> int | None:
-    if not ts or not isinstance(ts, str):
-        return None
-    try:
-        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-        return int(dt.timestamp() * 1000)
-    except ValueError:
-        return None
-
-
 def nearest(pattern: re.Pattern, text: str, at: int, end: int) -> str | None:
     """The match closest to the link [at, end) within NEAR characters, not overlapping it."""
     best, gap = None, NEAR + 1
@@ -155,77 +147,48 @@ def html_title(file_path: str | None) -> str | None:
     return None if not title or title.lower() in ("document", "artifact", "untitled", "index") else title
 
 
-def transcript_for(terminal: str) -> str | None:
-    result = subprocess.run(["hc", "get", terminal, "--json"], capture_output=True, text=True, timeout=10)
-    if result.returncode != 0:
-        return None
-    return json.loads(result.stdout).get("labels", {}).get("claude.transcript")
-
-
-def scan(path: str) -> tuple[list[tuple[str, str | None, int, int | None, str | None]], dict[str, dict]]:
+def scan(events) -> tuple[list[tuple[str, str | None, int, int | None, str | None]], dict[str, dict]]:
     found = []
     artifacts: dict[str, dict] = {}
-    pending_tool: dict[str, dict] = {}  # tool_use_id -> {title, description}
+    pending_tool: dict[str, dict] = {}  # tool call id -> {title, description}
 
-    with open(path, errors="replace") as f:
-        for line in f:
-            has_url = "://" in line
-            has_art = '"Artifact"' in line
-            if not has_url and not has_art and not pending_tool:
-                continue
-            try:
-                entry = json.loads(line)
-            except ValueError:
-                continue
-            etype = entry.get("type")
-            if etype not in ("user", "assistant") or entry.get("isMeta"):
-                continue
-            ts = parse_timestamp(entry.get("timestamp"))
-            content = (entry.get("message") or {}).get("content")
-            blocks = content if isinstance(content, list) else [content]
-            for block in blocks:
-                if isinstance(block, str):
-                    if "://" in block:
-                        for url, name, score, snip in links(block):
-                            found.append((url, name, score, ts, snip))
-                elif isinstance(block, dict):
-                    btype = block.get("type")
-                    if btype == "text":
-                        text = block.get("text") or ""
-                        if "://" in text:
-                            for url, name, score, snip in links(text):
-                                found.append((url, name, score, ts, snip))
-                    elif btype == "tool_use" and block.get("name") == "Artifact":
-                        inp = block.get("input") or {}
-                        title = inp.get("title") or html_title(inp.get("file_path"))
-                        if not title and inp.get("file_path"):
-                            stem = Path(inp["file_path"]).stem
-                            if stem.lower() not in ("artifact", "index"):
-                                title = stem
-                        desc = inp.get("description")
-                        meta = {"title": title, "description": desc}
-                        url_in = inp.get("url") or inp.get("type_url") or ""
-                        m = CLAUDE_ARTIFACT.match(url_in)
-                        if m and (title or desc):
-                            aid = m.group(1)
-                            cur = artifacts.setdefault(aid, {})
-                            if title and not cur.get("title"):
-                                cur["title"] = title
-                            if desc and not cur.get("description"):
-                                cur["description"] = desc
-                        elif block.get("id") and (title or desc):
-                            pending_tool[block["id"]] = meta
-                    elif btype == "tool_result" and block.get("tool_use_id") in pending_tool:
-                        meta = pending_tool.pop(block["tool_use_id"])
-                        res_str = json.dumps(block.get("content", ""))
-                        m = CLAUDE_ARTIFACT.search(res_str)
-                        if m:
-                            aid = m.group(1)
-                            cur = artifacts.setdefault(aid, {})
-                            if meta.get("title") and not cur.get("title"):
-                                cur["title"] = meta["title"]
-                            if meta.get("description") and not cur.get("description"):
-                                cur["description"] = meta["description"]
+    for event in events:
+        ts = event["at"]
+        if event["type"] == "text":
+            text = event["text"]
+            if "://" in text:
+                for url, name, score, snip in links(text):
+                    found.append((url, name, score, ts, snip))
+        elif event["type"] == "tool_call" and event["name"] == "Artifact":
+            inp = event["input"]
+            title = inp.get("title") or html_title(inp.get("file_path"))
+            if not title and inp.get("file_path"):
+                stem = Path(inp["file_path"]).stem
+                if stem.lower() not in ("artifact", "index"):
+                    title = stem
+            desc = inp.get("description")
+            meta = {"title": title, "description": desc}
+            url_in = inp.get("url") or inp.get("type_url") or ""
+            m = CLAUDE_ARTIFACT.match(url_in)
+            if m and (title or desc):
+                aid = m.group(1)
+                cur = artifacts.setdefault(aid, {})
+                if title and not cur.get("title"):
+                    cur["title"] = title
+                if desc and not cur.get("description"):
+                    cur["description"] = desc
+            elif event["call"] and (title or desc):
+                pending_tool[event["call"]] = meta
+        elif event["type"] == "tool_result" and event["call"] in pending_tool:
+            meta = pending_tool.pop(event["call"])
+            m = CLAUDE_ARTIFACT.search(event["output"])
+            if m:
+                aid = m.group(1)
+                cur = artifacts.setdefault(aid, {})
+                if meta.get("title") and not cur.get("title"):
+                    cur["title"] = meta["title"]
+                if meta.get("description") and not cur.get("description"):
+                    cur["description"] = meta["description"]
     return found, artifacts
 
 
@@ -365,11 +328,8 @@ def main() -> int:
 
     referenced, scores, artifacts = {}, {}, {}
     for terminal in terminals:
-        path = transcript_for(terminal)
-        if not path:
-            continue
         try:
-            found, art = scan(path)
+            found, art = scan(agent_session.events(agent_session.session(terminal)))
         except OSError:
             continue
         for aid, meta in art.items():

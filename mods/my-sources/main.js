@@ -125,7 +125,7 @@ export default class Sources extends View {
     if (!onScreen()) { this.visible = false; return; }
     if (!space || this.scanning) return;
     this.scanned = space.id;
-    const list = agents().filter((a) => a.space === space.id && a.app === "claude-code" && !a.address.includes("/"));
+    const list = agents().filter((a) => a.space === space.id && ["claude-code", "codex", "cursor"].includes(a.app) && !a.address.includes("/"));
     const resolveIds = this.untitledArtifactIds(space.id);
     if (!list.length && !resolveIds.length) return;
     const names = new Map(list.map((a) => [a.address, agentName(a)]));

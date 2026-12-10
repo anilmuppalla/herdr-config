@@ -19,9 +19,12 @@ one folder don't mix up:
 
 events() yields what was said and done, in order, as dicts:
   {"role": "user" | "assistant", "type": "text", "text"}
-  {"role": "assistant", "type": "tool_call", "call", "name", "command"}  command: shell text or ""
+  {"role": "assistant", "type": "tool_call", "call", "name", "command", "input"}
+      command: the shell text of a shell call, else ""; input: the call's arguments
   {"role": "tool", "type": "tool_result", "call", "output"}
-Cursor's transcript drops tool calls and results, so Cursor is read from its chat store.
+Each also has "at": when it happened, in ms since 1970, or None when unknown.
+Cursor's transcript drops tool calls and results, so Cursor is read from its chat store,
+which has no times: its events get the time Cursor stamps on the latest prompt.
 """
 
 from __future__ import annotations  # Herdr may run macOS's Python 3.9
@@ -32,10 +35,32 @@ import os
 import re
 import sqlite3
 import subprocess
+from datetime import datetime, timedelta, timezone
 
 HOME = os.path.expanduser("~")
 KINDS = {"claude-code": "claude", "claude": "claude", "codex": "codex", "cursor": "cursor", "cursor-agent": "cursor"}
 USER_QUERY = re.compile(r"<user_query>\s*(.*?)\s*</user_query>", re.DOTALL)
+# Cursor's prompt stamp: <timestamp>Wednesday, Dec 9, 2026, 2:08 PM (UTC-8)</timestamp>
+CURSOR_TIME = re.compile(r"<timestamp>\w+, (\w+ \d+, \d+, \d+:\d+ [AP]M) \(UTC([+-]\d+)(?::(\d+))?\)</timestamp>")
+
+
+def _iso_ms(value) -> int | None:
+    try:
+        return int(datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp() * 1000)
+    except ValueError:
+        return None
+
+
+def _cursor_ms(text: str) -> int | None:
+    found = CURSOR_TIME.search(text)
+    if not found:
+        return None
+    hours, minutes = int(found.group(2)), int(found.group(3) or 0)
+    zone = timezone(timedelta(hours=hours, minutes=minutes if hours >= 0 else -minutes))
+    try:
+        return int(datetime.strptime(found.group(1), "%b %d, %Y, %I:%M %p").replace(tzinfo=zone).timestamp() * 1000)
+    except ValueError:
+        return None
 
 
 def _run(cmd: list[str]) -> str:
@@ -116,19 +141,21 @@ def _claude(path: str):
             role = row.get("type")
             if role not in ("user", "assistant") or row.get("isMeta"):
                 continue
+            at = _iso_ms(row.get("timestamp"))
             content = (row.get("message") or {}).get("content")
             for block in content if isinstance(content, list) else [content]:
                 if isinstance(block, str):
-                    yield {"role": role, "type": "text", "text": block}
+                    yield {"role": role, "type": "text", "text": block, "at": at}
                 elif not isinstance(block, dict):
                     continue
                 elif block.get("type") == "text":
-                    yield {"role": role, "type": "text", "text": block.get("text") or ""}
+                    yield {"role": role, "type": "text", "text": block.get("text") or "", "at": at}
                 elif block.get("type") == "tool_use":
-                    command = (block.get("input") or {}).get("command") if block.get("name") == "Bash" else ""
-                    yield {"role": "assistant", "type": "tool_call", "call": block.get("id"), "name": block.get("name"), "command": command or ""}
+                    args = block.get("input") or {}
+                    command = args.get("command") if block.get("name") == "Bash" else ""
+                    yield {"role": "assistant", "type": "tool_call", "call": block.get("id"), "name": block.get("name"), "command": command or "", "input": args, "at": at}
                 elif block.get("type") == "tool_result":
-                    yield {"role": "tool", "type": "tool_result", "call": block.get("tool_use_id"), "output": _text(block.get("content"))}
+                    yield {"role": "tool", "type": "tool_result", "call": block.get("tool_use_id"), "output": _text(block.get("content")), "at": at}
 
 
 def _codex(path: str):
@@ -139,17 +166,18 @@ def _codex(path: str):
             except ValueError:
                 continue
             payload = row.get("payload") or {}
+            at = _iso_ms(row.get("timestamp"))
             if row.get("type") == "response_item" and payload.get("type") == "message" and payload.get("role") in ("user", "assistant"):
                 for block in payload.get("content") or []:
                     text = block.get("text") if isinstance(block, dict) else None
                     if text and not text.lstrip().startswith(("<", "# AGENTS.md instructions")):
-                        yield {"role": payload["role"], "type": "text", "text": text}
+                        yield {"role": payload["role"], "type": "text", "text": text, "at": at}
             elif payload.get("type") == "item_completed" and (payload.get("item") or {}).get("type") == "CommandExecution":
                 item = payload["item"]
                 command = item.get("command")
                 command = command[-1] if isinstance(command, list) and command else command or ""
-                yield {"role": "assistant", "type": "tool_call", "call": item.get("id"), "name": "shell", "command": command}
-                yield {"role": "tool", "type": "tool_result", "call": item.get("id"), "output": item.get("aggregated_output") or ""}
+                yield {"role": "assistant", "type": "tool_call", "call": item.get("id"), "name": "shell", "command": command, "input": {"command": command}, "at": at}
+                yield {"role": "tool", "type": "tool_result", "call": item.get("id"), "output": item.get("aggregated_output") or "", "at": at}
 
 
 def _cursor(store: str):
@@ -159,6 +187,7 @@ def _cursor(store: str):
         con.close()
     except sqlite3.Error:
         return
+    at = None
     for (data,) in rows:
         try:
             blob = json.loads(data)
@@ -174,17 +203,18 @@ def _cursor(store: str):
             if kind == "text" and role in ("user", "assistant"):
                 text = part.get("text") or ""
                 if role == "user":
+                    at = _cursor_ms(text) or at
                     query = USER_QUERY.search(text)  # Cursor wraps the prompt in <user_query>
                     if not query:
                         continue
                     text = query.group(1)
-                yield {"role": role, "type": "text", "text": text}
+                yield {"role": role, "type": "text", "text": text, "at": at}
             elif kind == "tool-call":
                 args = part.get("args") or {}
                 command = args.get("command") if part.get("toolName") == "Shell" else ""
-                yield {"role": "assistant", "type": "tool_call", "call": part.get("toolCallId"), "name": part.get("toolName"), "command": command or ""}
+                yield {"role": "assistant", "type": "tool_call", "call": part.get("toolCallId"), "name": part.get("toolName"), "command": command or "", "input": args, "at": at}
             elif kind == "tool-result":
-                yield {"role": "tool", "type": "tool_result", "call": part.get("toolCallId"), "output": _text(part.get("result"))}
+                yield {"role": "tool", "type": "tool_result", "call": part.get("toolCallId"), "output": _text(part.get("result")), "at": at}
 
 
 def events(found: dict | None):
