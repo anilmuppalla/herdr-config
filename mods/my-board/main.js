@@ -3,7 +3,7 @@
 // (props.part "watch", see watch.js) tells it what changed. Without a running orchestrator,
 // a new card is routed by route.py (one headless Claude call) as in v1.
 // Agent terminals carry the label herdr.board=<task id>. A card can have several sessions;
-// each one is a row that jumps to its tab, or reopens the Claude session if the tab is gone.
+// each one is a row that jumps to its tab, or reopens the agent session if the tab is gone.
 // Clicking a card opens its newest live session (else its newest one). Follow-ups go in the
 // agent's own tab.
 // Files (dropped, or picked with the clip) attach to the new task, or to a card before its
@@ -28,6 +28,8 @@ const STATUS_COLOR = { working: "working", blocked: "blocked", done: "done", idl
 const AGENTS = ["claude", "codex", "cursor"];
 // Card agents run without permission prompts: Codex in approve-for-me mode, Cursor in Run Everything.
 const NO_PROMPTS = { codex: "--approve-for-me", cursor: "--yolo" };
+// How each agent resumes a recorded session (its terminal's claude.session label).
+const RESUME = { claude: (id) => ["--resume", id], codex: (id) => ["resume", id], cursor: (id) => ["--resume", id] };
 const FALLBACK = { claude: { key: "claude", name: "Claude Code", icon: "icons/claude.svg", tint: false, run: ["claude"], installed: true } };
 
 const base = (path) => path.replace(/\/+$/, "").split("/").pop() || path;
@@ -258,12 +260,13 @@ export default class Board extends View {
     cx.spawn(async (cx) => { await this.write("rm", task.id); cx.notify(); });
   }
 
-  // A session row: its live terminal, else (tab gone) its Claude session reopened in its
+  // A session row: its live terminal, else (tab gone) its agent session reopened in its
   // space, or in a new space on its folder, as my-reopen does.
   openSession(task, s, cx) {
     const term = terminals().find((x) => x.address === s.terminal);
     if (runsAgent(term, s)) return run("pane.focus", { terminal: term.address });
-    if (!s.session) return notify({ title: "That session can't be reopened", body: (task.agent?.key ?? "claude") === "claude" ? "Its Claude session id was never recorded." : "Only Claude sessions can be reopened.", level: "info", timeout: 3000 });
+    const resume = RESUME[task.agent?.key ?? "claude"];
+    if (!s.session || !resume) return notify({ title: "That session can't be reopened", body: resume ? "Its session id was never recorded." : "Only Claude, Codex and Cursor sessions can be reopened.", level: "info", timeout: 3000 });
     cx.spawn(async (cx) => {
       try {
         const made = await this.launch(this.resumeCommand(task, s), task.id);
@@ -275,7 +278,11 @@ export default class Board extends View {
   }
 
   resumeCommand(task, s) {
-    const args = { argv: ["claude", "--resume", s.session] };
+    const key = task.agent?.key ?? "claude";
+    const argv = [...(task.agent?.argv ?? ["claude"]), ...RESUME[key](s.session)];
+    const flag = NO_PROMPTS[key];
+    if (flag && !argv.includes(flag)) argv.push(flag);
+    const args = { argv };
     if (s.folder) args.folder = s.folder;
     return spaces().some((x) => x.id === s.space)
       ? ["tab.new", { ...args, space: s.space, name: short(task.text) }]
