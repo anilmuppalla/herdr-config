@@ -940,6 +940,11 @@ def add_card(text: str) -> None:
     out({"added": True, "id": made["id"]})
 
 
+# An adopted agent's card agent, by the app its status reports (as my-board records new cards').
+ADOPTED_AGENTS = {"claude-code": {"key": "claude", "argv": ["claude"]}, "codex": {"key": "codex", "argv": ["codex"]},
+                  "cursor": {"key": "cursor", "argv": ["agent"]}}
+
+
 def adopt(terminal: str, title: str) -> None:
     """A card for an agent Anil started himself, with that agent as its session: no card-added
     event (the card already has an agent) and no new agent."""
@@ -951,6 +956,9 @@ def adopt(terminal: str, title: str) -> None:
     if LABEL in labels:
         fail(f"{address} is already a card's agent")
     space = labels["herdr.space"]
+    # The card's agent, so reopening the session later runs the same agent.
+    status = t.get("status")
+    agent = ADOPTED_AGENTS.get(status.get("app") if isinstance(status, dict) else None)
     folder = t.get("cwd") or next((s["folder"] for s in local_spaces() if s["id"] == space), None)
     made = {}
 
@@ -963,7 +971,8 @@ def adopt(terminal: str, title: str) -> None:
         session = {"terminal": address, "space": space, "folder": folder, "session": labels.get("claude.session"),
                    "started": now}
         made.update(id=f"task-{base36(now)}", text=title, sessions=[session], note="Adopted: started by Anil",
-                    created=now, turn=1, terminal=address, space=space, folder=folder)
+                    created=now, turn=1, terminal=address, space=space, folder=folder,
+                    **({"agent": agent} if agent else {}))
         tasks.append(dict(made))
     try:
         store.mutate(change)

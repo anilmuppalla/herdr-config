@@ -278,7 +278,7 @@ export default class Board extends View {
   }
 
   resumeCommand(task, s) {
-    const key = task.agent?.key ?? "claude";
+    const key = task.agent?.key ?? "claude"; // adopted cards record it too (board-hc card adopt)
     const argv = [...(task.agent?.argv ?? ["claude"]), ...RESUME[key](s.session)];
     const flag = NO_PROMPTS[key];
     if (flag && !argv.includes(flag)) argv.push(flag);

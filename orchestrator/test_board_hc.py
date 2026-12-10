@@ -81,6 +81,8 @@ elif sys.argv[1] == "get":  # a space agent of card c1 (an "other-*" one is c9's
     if t.startswith("loose"):
         labels.pop("herdr.space")
     status = None if t.startswith("shell") else {"state": open(state).read() if os.path.exists(state) else "idle"}
+    if status and "cursor" in t:  # free-cursor-*: a Cursor agent
+        status["app"] = "cursor"
     print(json.dumps({"address": t, "state": "exited" if t.startswith("dead") else "live", "labels": labels, "status": status}))
 """
 
@@ -1021,6 +1023,12 @@ class CardAdopt(Base):
         self.assertIn(["hc", "label", "free-1", f"herdr.board={cid}"], self.calls())
         self.assertFalse(any(c[:2] == ["herdr-app", "do"] for c in self.calls()))  # no new agent
         self.assertEqual(bhc.cards_by_terminal()["free-1"], cid)
+
+    def test_records_the_adopted_agent_so_its_session_reopens_with_it(self):
+        cid = json.loads(self.adopt("free-cursor-1")[1])["id"]
+        self.assertEqual(store.find(store.read(), cid)["agent"], {"key": "cursor", "argv": ["agent"]})
+        cid = json.loads(self.adopt("free-1")[1])["id"]
+        self.assertNotIn("agent", store.find(store.read(), cid))  # no app reported: my-board's default
 
     def test_refuses_a_cards_agent(self):
         self.assertEqual(self.adopt("c1-agent")[0], 2)  # labeled herdr.board=c1

@@ -51,12 +51,12 @@ export function snippet(text, ws) {
 // in transcript $1 contain every word in $2 (lowercase, space-separated). Claude
 // lines carry "userType"; Codex messages are "response_item"s; Cursor lines start
 // with their "role". Tool output, injected instructions, reminders and base64 data
-// (images, thinking signatures, encrypted reasoning) are skipped.
+// (images, thinking signatures, encrypted reasoning) and Cursor's prompt time are skipped.
 const MATCH = `LC_ALL=C grep -E '"userType":|"type":"response_item"|^[{]"role":"(user|assistant)"' -- "$1" |
 LC_ALL=C grep -E '"type":"(user|assistant)"|"role":"(user|assistant)"' |
 LC_ALL=C grep -v -E '"toolUseResult"|"isMeta":true|# AGENTS\\.md instructions|<environment_context>|<system-reminder>|<user_info>' |
 LC_ALL=C awk -v ws="$2" 'BEGIN { n = split(ws, W, " ") }
-{ gsub(/"(data|signature|encrypted_content)":"[^"]*"/, ""); l = tolower($0); for (i = 1; i <= n; i++) if (!(i in F) && (p = index(l, W[i]))) { F[i] = 1; if (i == 1) S = substr($0, p > 20 ? p - 20 : 1, ${SNIPPET_CHARS} + 20) }
+{ gsub(/"(data|signature|encrypted_content)":"[^"]*"/, ""); gsub(/<timestamp>[^<]*<\\\/timestamp>/, ""); l = tolower($0); for (i = 1; i <= n; i++) if (!(i in F) && (p = index(l, W[i]))) { F[i] = 1; if (i == 1) S = substr($0, p > 20 ? p - 20 : 1, ${SNIPPET_CHARS} + 20) }
   c = 0; for (i in F) c++; if (c == n) { print S; exit } }'`;
 
 /** Tabs whose terminal's conversation has every word: Map tab id → snippet.
@@ -69,6 +69,7 @@ export async function searchConversations(io, targets, ws, cache = {}) {
     targets.map(async (t) => {
       if (!cache.paths.has(t.address)) cache.paths.set(t.address, findTranscript(io, t));
       const path = await cache.paths.get(t.address);
+      if (!path) cache.paths.delete(t.address); // a starting agent may have one by the next search
       if (path) tabsOf.set(path, [...(tabsOf.get(path) ?? []), t.tab]);
     }),
   );

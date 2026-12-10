@@ -41,6 +41,8 @@ from datetime import datetime, timedelta, timezone
 
 HOME = os.path.expanduser("~")
 KINDS = {"claude-code": "claude", "claude": "claude", "codex": "codex", "cursor": "cursor", "cursor-agent": "cursor"}
+# Text Codex adds as a user message: its instructions preamble and <tag>-wrapped context.
+INJECTED = re.compile(r"\s*(?:# AGENTS\.md instructions|<[A-Za-z_]+[ >])")
 USER_QUERY = re.compile(r"<user_query>\s*(.*?)\s*</user_query>", re.DOTALL)
 # Cursor's prompt stamp: <timestamp>Wednesday, Dec 9, 2026, 2:08 PM (UTC-8)</timestamp>
 CURSOR_TIME = re.compile(r"<timestamp>\w+, (\w+ \d+, \d+, \d+:\d+ [AP]M) \(UTC([+-]\d+)(?::(\d+))?\)</timestamp>")
@@ -95,7 +97,11 @@ def session(terminal: str) -> dict | None:
             with open(f"{HOME}/.claude/sessions/{pid}.json") as f:
                 sid = json.load(f)["sessionId"]
         except (OSError, ValueError, KeyError, TypeError):
-            return None
+            # No session file there (say, CLAUDE_CONFIG_DIR moves it): the labels Claude's
+            # SessionStart hook puts on the terminal (~/.claude/hooks/herdr-session-label.py).
+            labels = info.get("labels") or {}
+            sid, transcript = labels.get("claude.session"), labels.get("claude.transcript")
+            return {"kind": kind, "id": sid, "transcript": transcript, "store": None} if sid and transcript else None
         return {"kind": kind, "id": sid, "transcript": _newest(f"{HOME}/.claude/projects/*/{sid}.jsonl"), "store": None}
     open_files = [line[1:] for line in _run(["lsof", "-p", str(pid), "-Fn"]).splitlines() if line.startswith("n")]
     if kind == "cursor":
@@ -172,7 +178,7 @@ def _codex(path: str):
             if row.get("type") == "response_item" and payload.get("type") == "message" and payload.get("role") in ("user", "assistant"):
                 for block in payload.get("content") or []:
                     text = block.get("text") if isinstance(block, dict) else None
-                    if text and not text.lstrip().startswith(("<", "# AGENTS.md instructions")):
+                    if text and not INJECTED.match(text):
                         yield {"role": payload["role"], "type": "text", "text": text, "at": at}
             elif payload.get("type") == "item_completed" and (payload.get("item") or {}).get("type") == "CommandExecution":
                 item = payload["item"]

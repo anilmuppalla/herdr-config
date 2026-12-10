@@ -60,6 +60,10 @@ test("R3: every word must be in the conversation; snippets show the match", asyn
   assert.deepEqual([...(await searchConversations(io, targets, ["browser"], cache)).keys()].sort(), ["t1", "t2", "t4"]);
   assert.equal((await searchConversations(io, targets, ["zebra"], cache)).size, 0);
   assert.equal((await searchConversations(io, targets, ["darwin"], cache)).size, 0);
+  // Cursor's prompt time isn't something said; a transcript that appears later is found.
+  sessions.a3 = put("late.jsonl", '{"role":"user","message":{"content":[{"type":"text","text":"<timestamp>Wednesday, Dec 9</timestamp> zebra"}]}}\n');
+  assert.deepEqual([...(await searchConversations(io, targets, ["zebra"], cache)).keys()], ["t3"]);
+  assert.equal((await searchConversations(io, targets, ["wednesday"], cache)).size, 0);
 });
 
 test("snippets are short and marked when cut", () => {
