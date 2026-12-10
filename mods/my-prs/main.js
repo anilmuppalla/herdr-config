@@ -7,6 +7,8 @@ import { v_flex, h_flex, Scrollbar } from "gpui-base";
 import { spaces, agents, run, exec, theme, appHome, checking, notify } from "herdr";
 
 const SCAN = `${appHome()}/mods/my-prs/scan.py`;
+// The agents scan.py can read (lib/agent_session.py).
+const AGENT_APPS = new Set(["claude-code", "codex", "cursor"]);
 const HERDR_TASK = `${appHome()}/tasks/herdr-task`;
 const SCAN_EVERY = 10000;
 const INFO_TTL = 300000; // how long a PR's title and state (gh) are reused
@@ -45,7 +47,7 @@ export default class Prs extends View {
     const space = spaces().find((s) => s.active);
     if (this.scanning) return;
     this.scanned = space?.id ?? null;
-    const list = space ? agents().filter((a) => a.space === space.id && a.app === "claude-code" && !a.address.includes("/")) : [];
+    const list = space ? agents().filter((a) => a.space === space.id && AGENT_APPS.has(a.app) && !a.address.includes("/")) : [];
     const names = new Map(list.map((a) => [a.address, agentName(a)]));
     this.scanning = true;
     cx.spawn(async (cx) => {
