@@ -14,7 +14,8 @@ one folder don't mix up:
   - Claude: ~/.claude/sessions/<pid>.json names the session.
   - Codex: the process holds its transcript open; each, sub-threads included, records the
     main thread's session_id.
-  - Cursor: the process holds its chat store open, ~/.cursor/chats/<hash>/<chat id>/store.db.
+  - Cursor: the process holds its chat store open, ~/.cursor/chats/<hash>/<chat id>/store.db
+    (or under CURSOR_CONFIG_DIR).
 
 events() yields what was said and done, in order, as dicts:
   {"role": "user" | "assistant", "type": "text", "text"}
@@ -71,11 +72,13 @@ def session(terminal: str) -> dict | None:
         return {"kind": kind, "id": sid, "transcript": _newest(f"{HOME}/.claude/projects/*/{sid}.jsonl"), "store": None}
     open_files = [line[1:] for line in _run(["lsof", "-p", str(pid), "-Fn"]).splitlines() if line.startswith("n")]
     if kind == "cursor":
-        store = next((p for p in open_files if re.search(r"/\.cursor/chats/[^/]+/[^/]+/store\.db$", p)), None)
+        # <config>/chats/<hash>/<chat id>/store.db; <config> is ~/.cursor unless CURSOR_CONFIG_DIR moves it.
+        store = next((p for p in open_files if re.search(r"/chats/[^/]+/[^/]+/store\.db$", p)), None)
         if not store:
             return None
         sid = os.path.basename(os.path.dirname(store))
-        transcript = _newest(f"{HOME}/.cursor/projects/*/agent-transcripts/{sid}/{sid}.jsonl")
+        config = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(store))))
+        transcript = _newest(f"{config}/projects/*/agent-transcripts/{sid}/{sid}.jsonl")
         return {"kind": kind, "id": sid, "transcript": transcript, "store": store}
     held = next((p for p in open_files if re.search(r"/rollout-[^/]*\.jsonl$", p)), None)
     if not held:

@@ -1,9 +1,12 @@
 {
+  "layout:my-layout": {
+    "cmd-t": "my-tabs.new-tab"
+  },
   "global": {
     "cmd-q": "app.quit",
     "cmd-h": "app.hide",
     "cmd-alt-h": "app.hide_others",
-    "cmd-t": "my-tabs.new-tab",
+    "cmd-t": "tab.new",
     "cmd-w": "tab.close",
     "cmd-shift-t": "my-reopen.reopen",
     "ctrl-tab": "tab.next",

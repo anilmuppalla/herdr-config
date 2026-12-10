@@ -18,8 +18,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 import agent_session  # noqa: E402
 
 PR_URL = re.compile(r"https://github\.com/([\w.-]+)/([\w.-]+)/pull/(\d+)")
-# `gh pr create` run as a command (line start or after ; & | ( `), not quoted inside another.
-GH_PR_CREATE = re.compile(r"(?:^|[;&|(`])\s*gh\s+pr\s+create\b", re.M)
+# `gh pr create` run as a command (line start or after ; & | ( `, maybe after VAR=value
+# settings), not quoted inside another.
+GH_PR_CREATE = re.compile(r"(?:^|[;&|(`])\s*(?:\w+=\S*\s+)*gh\s+pr\s+create\b", re.M)
 
 
 def urls(text: str) -> list[str]:
@@ -36,7 +37,8 @@ def scan(events) -> tuple[list[str], list[str]]:
         elif event["type"] == "tool_call" and GH_PR_CREATE.search(event["command"]):
             creating.add(event["call"])
         elif event["type"] == "tool_result" and event["call"] in creating:
-            created += urls(event["output"])
+            # gh pr create prints the new PR's URL last; earlier ones came from other commands.
+            created += urls(event["output"])[-1:]
     return created, referenced
 
 

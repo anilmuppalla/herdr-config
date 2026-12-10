@@ -53,7 +53,7 @@ function formatShortcut(keys, mac) {
 }
 
 function shortcut(name) {
-  const k = keys().find(b => b.section === "global" && b.action === name);
+  const k = keys().find(b => (b.section === "global" || b.section === `layout:${shared("layout")}`) && b.action === name);
   return formatShortcut(k?.keys, window()?.platform === "macos");
 }
 
