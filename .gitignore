@@ -15,6 +15,7 @@
 !/mods/spaces-pr/
 !/orchestrator/
 !/tasks/
+!/lib/
 # Written by Herdr on every start, or local junk
 gpui-kit.d.ts
 jsconfig.json
