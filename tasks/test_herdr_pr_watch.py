@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 from herdr_pr_watch import (
+    FOLLOWUP_AFTER_SEC,
     MAX_ROUNDS_PER_SHA,
+    UNOWNED_REFRESH_SEC,
     action_pr_watch,
     build_agent_message,
     clean_review_body,
@@ -40,6 +43,8 @@ def _make_pr_payload(
     comments: list[dict[str, Any]] | None = None,
     reviews: list[dict[str, Any]] | None = None,
     threads: list[dict[str, Any]] | None = None,
+    head_ref: str = "anil/feat/ope-54-midi-model-selector",
+    base_ref: str = "main",
 ) -> dict[str, Any]:
     if committed_date is None:
         committed_date = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
@@ -49,9 +54,9 @@ def _make_pr_payload(
         "url": f"https://github.com/suno-ai/glockenspiel/pull/{number}",
         "state": state,
         "isDraft": is_draft,
-        "headRefName": "anil/feat/ope-54-midi-model-selector",
+        "headRefName": head_ref,
         "headRefOid": head_sha,
-        "baseRefName": "main",
+        "baseRefName": base_ref,
         "mergeable": mergeable,
         "mergeStateStatus": merge_state,
         "reviewDecision": "REVIEW_REQUIRED",
@@ -585,6 +590,180 @@ class PrWatchLoopTest(unittest.TestCase):
         set_pr_watch_paused(self.store, "suno-ai/glockenspiel#999", True)
         res2 = watch_pr(self.store, "suno-ai/glockenspiel#999", fetch_pr_fn=lambda *_: self.fail("should reuse existing row"))
         self.assertFalse(res2["paused"])
+
+
+MS = "anil/feat/ope-54-midi-model-selector"
+I18N = "anil/feat/ope-54-midi-i18n"
+EC = "anil/fix/ope-54-midi-error-copy"
+
+
+class StuckConflictTest(unittest.TestCase):
+    """2026-12-11: suno-ai/glockenspiel#71687 sat merge-conflicted for ~13 hours.
+
+    Anil: "the conflict sat for about 13 hours and I had to ask for the fix by hand."
+    The watcher told t1g1 once (23:11, round 5), then deduped the same commit and issues forever:
+    no follow-up when t1g1 ended its turn without a push, no escalation (the round limits sit
+    behind the dedup), nothing for t1hb when it took over the worktree, a message that said to
+    rebase onto the PR's own base when the conflict came from `main` under a 3-PR stack, and no
+    refresh or alert at all for the stack's other PRs (#71887's failing check went unnoticed).
+    """
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.wt = self.root / "ope-54-midi-model-selector"
+        self.wt.mkdir()
+        self.store = Store(self.root / "tasks.db")
+        self.now = int(time.time() * 1000)  # watch_pr stamps rows with the real clock
+        self.sent: list[tuple[str, str]] = []
+        self.alerts: list[tuple[str, str]] = []
+        self.prs: dict[int, dict[str, Any]] = {}
+
+    def tearDown(self) -> None:
+        self.store.db.close()
+        self.tmp.cleanup()
+
+    def _pr(self, number: int, head: str, base: str, sha: str, **kw: Any) -> dict[str, Any]:
+        pr = _make_pr_payload(number=number, head_ref=head, base_ref=base, head_sha=sha, **kw)
+        self.prs[number] = pr
+        return pr
+
+    def _run(self, terms: list[tuple[str, str, str]]) -> dict[str, Any]:
+        """`terms`: (address, agent, state) for live agents, all in the model-selector worktree."""
+        listed = [
+            {"address": a, "agent": app, "cwd": str(self.wt), "state": "live", "status": st, "turn": 3}
+            for a, app, st in terms
+        ]
+        detail = {
+            a: {"address": a, "state": "live", "parent": None, "cwd": str(self.wt), "status": {"app": app, "state": st}}
+            for a, app, st in terms
+        }
+
+        def find_pr(repo: str, branch: str) -> dict[str, Any] | None:
+            for pr in self.prs.values():
+                if pr["headRefName"] == branch:
+                    return {k: pr[k] for k in ("number", "url", "title", "state", "isDraft", "headRefName", "headRefOid", "baseRefName")}
+            return None
+
+        return action_pr_watch(
+            self.store,
+            list_terminals=lambda: listed,
+            lookup_terminal=detail.get,
+            sender=lambda addr, msg: self.sent.append((addr, msg)),
+            alert=lambda title, body: self.alerts.append((title, body)),
+            inspect_git=lambda _: {
+                "worktree": str(self.wt),
+                "branch": MS,
+                "repo": "suno-ai/glockenspiel",
+                "head_sha": self.prs[71687]["headRefOid"],
+                "upstream": "origin/" + MS,
+            },
+            find_pr_fn=find_pr,
+            fetch_pr_fn=lambda repo, num: self.prs[num],
+            fetch_log_fn=lambda repo, chk: "FAIL suno_utils/test_x.py",
+            clock=lambda: self.now,
+        )
+
+    def _result(self, out: dict[str, Any], number: int) -> dict[str, Any]:
+        return next(r for r in out["results"] if r.get("pr_key") == f"suno-ai/glockenspiel#{number}")
+
+    def _conflicted_71687(self) -> None:
+        self._pr(71687, MS, "main", "9eb84bd", mergeable="CONFLICTING", merge_state="DIRTY")
+
+    def test_quiet_agent_gets_one_followup_then_anil_is_told(self) -> None:
+        self.store.create(terminal="t1g1", status="done", title="OPE-54", folder=str(self.wt), agent="cursor")
+        self._conflicted_71687()
+        self.assertEqual(self._result(self._run([("t1g1", "cursor", "done")]), 71687)["action"], "notified")
+
+        # While the agent works on it (23:11 -> 03:39), and right after, the watcher waits.
+        self.now += 60_000
+        self.assertEqual(self._result(self._run([("t1g1", "cursor", "working")]), 71687)["action"], "deduped")
+        self.now += 4 * 3600_000
+        self.assertEqual(self._result(self._run([("t1g1", "cursor", "working")]), 71687)["action"], "deduped")
+        self.assertEqual(len(self.sent), 1)
+
+        # The turn ends with the conflict still there on the same commit: one follow-up.
+        self.now += 60_000
+        r = self._result(self._run([("t1g1", "cursor", "done")]), 71687)
+        self.assertEqual(r["action"], "notified")
+        self.assertEqual(len(self.sent), 2)
+        self.assertIn("still", self.sent[1][1])
+
+        self.now += 60_000
+        self.assertEqual(self._result(self._run([("t1g1", "cursor", "done")]), 71687)["action"], "deduped")
+
+        # Still unresolved after the follow-up: escalate and tell Anil, once.
+        self.now += FOLLOWUP_AFTER_SEC * 1000
+        r = self._result(self._run([("t1g1", "cursor", "done")]), 71687)
+        self.assertEqual(r["action"], "escalated")
+        self.assertEqual(len(self.alerts), 1)
+        self.assertIn("71687", self.alerts[0][0] + self.alerts[0][1])
+        self.assertIn("PR #71687", self.store.by_terminal("t1g1")["needs_you"])
+        for _ in range(3):
+            self.now += FOLLOWUP_AFTER_SEC * 1000
+            self.assertEqual(self._result(self._run([("t1g1", "cursor", "done")]), 71687)["action"], "escalated")
+        self.assertEqual(len(self.alerts), 1)
+        self.assertEqual(len(self.sent), 2)
+
+    def test_new_owner_in_the_worktree_is_told_about_the_open_conflict(self) -> None:
+        self._conflicted_71687()
+        self._run([("t1g1", "cursor", "done")])
+        self.assertEqual([a for a, _ in self.sent], ["t1g1"])
+
+        # t1g1's agent exits; t1hb (Claude Code) in the same worktree now owns the PR.
+        self.now += 60_000
+        r = self._result(self._run([("t1hb", "claude-code", "done")]), 71687)
+        self.assertEqual(r["action"], "notified")
+        self.assertEqual([a for a, _ in self.sent], ["t1g1", "t1hb"])
+        self.assertIn("Merge conflict", self.sent[1][1])
+
+    def test_stacked_conflict_points_at_the_bottom_of_the_stack(self) -> None:
+        self._pr(71748, EC, "main", "2c2cb79")
+        self._pr(71887, I18N, EC, "670a636")
+        self._pr(71687, MS, I18N, "9eb84bd", mergeable="CONFLICTING", merge_state="DIRTY")
+        self._run([("t1g1", "cursor", "done")])
+        self.assertEqual(len(self.sent), 1)
+        msg = self.sent[0][1]
+        for part in ("#71887", "#71748", f"`{EC}`", f"`{I18N}`", "origin/main", "--force-with-lease"):
+            self.assertIn(part, msg)
+        self.assertNotIn(f"rebase onto (or merge) `origin/{I18N}`", msg)
+
+    def test_stack_prs_are_watched_and_their_failures_go_to_the_stack_owner(self) -> None:
+        # #71887 was watched by hand before it was retargeted: stale base `main`, no terminal.
+        watch_pr(self.store, "suno-ai/glockenspiel#71887", fetch_pr_fn=lambda *_: _make_pr_payload(
+            number=71887, head_ref=I18N, base_ref="main", head_sha="670a636"))
+        self._pr(71748, EC, "main", "2c2cb79", contexts=[_check_run("ci", conclusion="SUCCESS")])
+        self._pr(71887, I18N, EC, "670a636", contexts=[_check_run("ci", conclusion="SUCCESS")])
+        self._pr(71687, MS, I18N, "48962e7", contexts=[_check_run("ci", conclusion="SUCCESS")])
+        self._run([("t1hb", "claude-code", "done")])
+        self.assertIsNotNone(get_pr_watch(self.store, "suno-ai/glockenspiel#71748"))
+
+        # #71887 gets a failing check at 5765dd4; nobody works in its worktree.
+        self._pr(71887, I18N, EC, "5765dd4", contexts=[_check_run("suno-utils unit tests", conclusion="FAILURE")])
+        self.now += (UNOWNED_REFRESH_SEC + 1) * 1000
+        out = self._run([("t1hb", "claude-code", "done")])
+        self.assertEqual(self._result(out, 71887)["action"], "notified")
+        self.assertEqual([a for a, _ in self.sent], ["t1hb"])
+        self.assertIn("#71887", self.sent[0][1])
+        self.assertIn(f"`{I18N}`", self.sent[0][1])
+        self.assertIn("suno-utils unit tests", self.sent[0][1])
+        row = get_pr_watch(self.store, "suno-ai/glockenspiel#71887")
+        self.assertEqual((row["head_sha"], row["base_branch"], row["terminal"]), ("5765dd4", EC, None))
+        self.assertEqual(get_pr_watch(self.store, "suno-ai/glockenspiel#71748")["state"], "green")
+
+    def test_unowned_pr_with_no_live_agent_in_its_stack_alerts_anil_once(self) -> None:
+        self._pr(71748, EC, "main", "2c2cb79", contexts=[_check_run("ci", conclusion="SUCCESS")])
+        watch_pr(self.store, "suno-ai/glockenspiel#71748", fetch_pr_fn=lambda *_: self.prs[71748])
+        self._pr(71687, MS, "main", "48962e7", contexts=[_check_run("ci", conclusion="SUCCESS")])
+        self._pr(71748, EC, "main", "7322829", contexts=[_check_run("ci", conclusion="FAILURE")])
+        for _ in range(3):
+            self.now += (UNOWNED_REFRESH_SEC + 1) * 1000
+            out = self._run([("t1hb", "claude-code", "done")])
+            self.assertEqual(self._result(out, 71748)["action"], "escalated")
+        self.assertEqual(self.sent, [])
+        self.assertEqual(len(self.alerts), 1)
+        self.assertIn("71748", self.alerts[0][0] + self.alerts[0][1])
+        self.assertEqual(get_pr_watch(self.store, "suno-ai/glockenspiel#71748")["head_sha"], "7322829")
 
 
 if __name__ == "__main__":

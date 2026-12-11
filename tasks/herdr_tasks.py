@@ -48,6 +48,7 @@ from herdr_pr_watch import (
     action_pr_watch,
     init_pr_watch_schema,
     is_pr_watch_enabled,
+    notify_anil,
     list_pr_watches,
     pr_watch_status,
     reset_pr_watch,
@@ -1557,6 +1558,7 @@ def main(argv: list[str] | None = None) -> None:
                 list_terminals=hc_ls,
                 lookup_terminal=hc_get,
                 sender=hc_send,
+                alert=notify_anil,
             )
             if not args.quiet:
                 print(json.dumps(out, indent=2))

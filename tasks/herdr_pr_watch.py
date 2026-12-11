@@ -25,6 +25,12 @@ PR_WATCH_SEC = 45
 MIN_NOTIFY_COOLDOWN_SEC = 120
 MAX_ROUNDS_PER_SHA = 2
 MAX_TOTAL_ROUNDS = 12
+# Same commit, same issues, and the notified agent's turn is over: ask once more after this long.
+FOLLOWUP_AFTER_SEC = 900
+# Watched PRs with no live agent in their worktree are re-read this often.
+UNOWNED_REFRESH_SEC = 300
+STACK_ROOT_BRANCHES = {"main", "master", "develop"}
+MAX_STACK_DEPTH = 6
 PENDING_WAIT_FOR_REVIEWS_SEC = 300
 MAX_FAILED_LOG_JOBS = 3
 MAX_JOB_LOG_CHARS = 2200
@@ -78,6 +84,7 @@ create table if not exists pr_watches (
   last_notified_sha text,
   last_notified_fingerprint text,
   last_notified_at integer,
+  last_notified_terminal text,
   notify_rounds integer default 0,
   total_rounds integer default 0,
   green_notified_sha text,
@@ -98,6 +105,7 @@ create index if not exists pr_watches_state on pr_watches(state);
 PR_WATCH_MIGRATIONS = (
     ("watch_comments", "integer default 1"),
     ("handled_comment_ids", "text"),
+    ("last_notified_terminal", "text"),
 )
 
 PR_DETAILS_QUERY = """
@@ -483,6 +491,56 @@ def gh_fetch_failed_job_log(
     if parts:
         return "\n".join(parts)[:1200]
     return ""
+
+
+def find_pr_stack(
+    repo: str,
+    base_branch: str,
+    find_pr_fn: Callable[[str, str], dict[str, Any] | None],
+) -> list[dict[str, Any]]:
+    """The open PRs under a stacked PR, nearest first: each one's head branch is the previous one's base."""
+    stack: list[dict[str, Any]] = []
+    base = base_branch
+    seen: set[str] = set()
+    while base and base not in STACK_ROOT_BRANCHES and base not in seen and len(stack) < MAX_STACK_DEPTH:
+        seen.add(base)
+        try:
+            pr = find_pr_fn(repo, base)
+        except Exception:
+            break
+        if not pr or pr.get("headRefName") != base:
+            break
+        stack.append(pr)
+        base = pr.get("baseRefName") or ""
+    return stack
+
+
+def find_branch_worktree(any_worktree: str | None, branch: str) -> str | None:
+    """The local worktree that has `branch` checked out, found from any worktree of the same repo."""
+    if not any_worktree or not os.path.isdir(any_worktree):
+        return None
+    r = git(any_worktree, "worktree", "list", "--porcelain", check=False, timeout=10)
+    if r.returncode != 0:
+        return None
+    path = None
+    for line in r.stdout.splitlines():
+        if line.startswith("worktree "):
+            path = line[len("worktree "):]
+        elif line == f"branch refs/heads/{branch}" and path:
+            return path
+    return None
+
+
+def notify_anil(title: str, body: str) -> None:
+    """A macOS notification, for PRs the watcher can't get fixed on its own."""
+    try:
+        subprocess.run(
+            ["osascript", "-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run", title, body],
+            capture_output=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        _log(f"notification failed: {e}")
 
 
 # ---- evaluation & formatting -----------------------------------------------------------
@@ -903,16 +961,55 @@ def build_agent_message(
     *,
     job_logs: dict[str, str] | None = None,
     round_num: int = 1,
+    stack: list[dict[str, Any]] | None = None,
+    follow_up: bool = False,
+    via: dict[str, Any] | None = None,
 ) -> str:
-    """Build a concise, actionable prompt to send to the owning agent via `hc send`."""
+    """Build a concise, actionable prompt to send to the owning agent via `hc send`.
+
+    `stack`: the open PRs under this one (see `find_pr_stack`). `follow_up`: the same issues are
+    still open after the last message. `via`: this PR has no live agent of its own and goes to the
+    agent of another PR in its stack (`{"number", "worktree"}`).
+    """
     short_sha = (ev["head_sha"] or "")[:7] or "unknown"
     lines: list[str] = [
         f"[herdr-pr-watch] PR #{number} ({repo}, branch `{ev['branch']}`, commit `{short_sha}`, round {round_num}) needs attention before CI is green:",
         f"PR URL: {ev['url']}",
-        "",
     ]
+    if via:
+        where = f"its worktree `{via['worktree']}`" if via.get("worktree") else f"a worktree of `{ev['branch']}`"
+        lines.append(
+            f"No agent works on PR #{number}. You own PR #{via['number']} in the same stack, so this one is yours too: "
+            f"fix it in {where}, not on your current branch. If you can't, say so and stop."
+        )
+    if follow_up:
+        lines.append(
+            f"These issues are still open on `{short_sha}` after your last turn ended without a fix. "
+            "Fix them now, or reply with what blocks you so Anil can step in."
+        )
+    lines.append("")
     section = 1
-    if ev["has_conflict"]:
+    if ev["has_conflict"] and stack:
+        root = stack[-1].get("baseRefName") or "main"
+        chain = " → ".join(
+            [f"#{number} `{ev['branch']}`"] + [f"#{p['number']} `{p['headRefName']}`" for p in stack] + [f"`{root}`"]
+        )
+        bottom_up = [p["headRefName"] for p in reversed(stack)] + [ev["branch"]]
+        steps = f"`{bottom_up[0]}` onto `origin/{root}`" + "".join(
+            f", then `{b}` onto the new `{a}`" for a, b in zip(bottom_up, bottom_up[1:])
+        )
+        lines.append(f"{section}. Merge conflict in a stacked PR:")
+        lines.append(
+            f"   - GitHub reports mergeable={ev['mergeable']} (mergeStateStatus={ev['merge_state']}). The stack is {chain}. "
+            f"A conflict here usually comes from `{root}` moving under the whole stack, so rebasing onto `origin/{ev['base_branch']}` alone won't fix it."
+        )
+        lines.append(
+            f"   - `git fetch origin`, then `git merge-tree --write-tree --name-only origin/{root} HEAD` lists the conflicting files. "
+            f"Rebase bottom first: {steps}. Resolve conflicts, run the relevant checks, then push all {len(bottom_up)} branches with `--force-with-lease`, bottom first."
+        )
+        lines.append("")
+        section += 1
+    elif ev["has_conflict"]:
         lines.append(f"{section}. Merge conflict with `{ev['base_branch']}`:")
         lines.append(
             f"   - GitHub reports mergeable={ev['mergeable']} (mergeStateStatus={ev['merge_state']}). "
@@ -1151,6 +1248,7 @@ def reset_pr_watch(store: Any, pr_key_or_num: str) -> dict[str, Any]:
         last_notified_sha=None,
         last_notified_fingerprint=None,
         last_notified_at=None,
+        last_notified_terminal=None,
         handled_comment_ids=None,
         notify_rounds=0,
         total_rounds=0,
@@ -1279,13 +1377,17 @@ def action_pr_watch(
     list_terminals: Callable[[], list[dict[str, Any]]],
     lookup_terminal: Callable[[str], dict[str, Any] | None],
     sender: Callable[[str, str], None],
+    alert: Callable[[str, str], None] | None = None,
     inspect_git: Callable[[str], dict[str, Any] | None] = inspect_git_worktree,
     find_pr_fn: Callable[[str, str], dict[str, Any] | None] = gh_find_open_pr,
     fetch_pr_fn: Callable[[str, int], dict[str, Any]] = gh_fetch_pr_details,
     fetch_log_fn: Callable[[str, dict[str, Any]], str] = gh_fetch_failed_job_log,
     clock: Callable[[], int] = _now_ms,
 ) -> dict[str, Any]:
-    """Run one PR discovery + CI/review check + agent notification cycle."""
+    """Run one PR discovery + CI/review check + agent notification cycle.
+
+    `alert(title, body)` tells Anil when a PR needs him (escalations, PRs with no live agent).
+    """
     lock_path = _lock_path_for(store)
     lock_file = None
     if lock_path and not dry_run:
@@ -1310,6 +1412,7 @@ def action_pr_watch(
             list_terminals=list_terminals,
             lookup_terminal=lookup_terminal,
             sender=sender,
+            alert=alert or (lambda _title, _body: None),
             inspect_git=inspect_git,
             find_pr_fn=find_pr_fn,
             fetch_pr_fn=fetch_pr_fn,
@@ -1322,6 +1425,27 @@ def action_pr_watch(
                 fcntl.flock(lock_file, fcntl.LOCK_UN)
             finally:
                 lock_file.close()
+
+
+def _stack_owner(rows: list[dict[str, Any]], row: dict[str, Any], live_addrs: set[str]) -> dict[str, Any] | None:
+    """The nearest watched PR in `row`'s stack (linked by head and base branches) whose agent is live."""
+    by_branch = {r["branch"]: r for r in rows if r["repo"] == row["repo"] and r.get("branch")}
+    seen = {row["pr_key"]}
+    frontier = [row]
+    while frontier:
+        nxt: list[dict[str, Any]] = []
+        for cur in frontier:
+            parent = by_branch.get(cur.get("base_branch") or "")
+            children = [r for r in by_branch.values() if r.get("base_branch") and r.get("base_branch") == cur.get("branch")]
+            for n in [parent, *children]:
+                if not n or n["pr_key"] in seen:
+                    continue
+                seen.add(n["pr_key"])
+                if n.get("terminal") in live_addrs:
+                    return n
+                nxt.append(n)
+        frontier = nxt
+    return None
 
 
 def _run_pr_watch_unlocked(
@@ -1337,6 +1461,7 @@ def _run_pr_watch_unlocked(
     list_terminals: Callable[[], list[dict[str, Any]]],
     lookup_terminal: Callable[[str], dict[str, Any] | None],
     sender: Callable[[str, str], None],
+    alert: Callable[[str, str], None],
     inspect_git: Callable[[str], dict[str, Any] | None],
     find_pr_fn: Callable[[str, str], dict[str, Any] | None],
     fetch_pr_fn: Callable[[str, int], dict[str, Any]],
@@ -1351,50 +1476,43 @@ def _run_pr_watch_unlocked(
     eff_watch_reviews = is_pr_watch_reviews_enabled(store) if watch_reviews is None else watch_reviews
     eff_watch_comments = is_pr_watch_comments_enabled(store) if watch_comments is None else watch_comments
     terminals = list_terminals()
+    live_by_addr = {t["address"]: t for t in terminals if _is_local_agent(t)}
     groups = discover_session_worktrees(store, terminals, inspect_git=inspect_git, terminal_filter=terminal_filter)
 
     results: list[dict[str, Any]] = []
     seen_keys: set[str] = set()
     errors: list[str] = []
 
-    for grp in groups:
-        repo = grp["repo"]
-        branch = grp["branch"]
-        worktree = grp["worktree"]
-        local_head = grp["head_sha"]
+    def busy_of(addr: str | None) -> str | None:
+        t = live_by_addr.get(addr or "")
+        if not t:
+            return None
+        _, st = _terminal_agent_and_state(t)
+        return f"agent {addr} is {st}" if st in ("working", "blocked") else None
 
-        try:
-            found = find_pr_fn(repo, branch)
-        except Exception as e:
-            err = f"{repo}:{branch}: {e}"
-            errors.append(err)
-            results.append({"repo": repo, "branch": branch, "action": "error", "error": str(e)})
-            continue
-
-        if not found:
-            continue
-        number = int(found["number"])
+    def process(
+        repo: str,
+        number: int,
+        *,
+        worktree: str,
+        local_head: str,
+        owner_addr: str | None,
+        busy_reason: str | None,
+        record_terminal: str | None,
+        via: dict[str, Any] | None = None,
+    ) -> None:
+        """Check one PR and notify, wait, or escalate. `owner_addr` gets messages; `record_terminal` is stored as its terminal."""
         pr_key = f"{repo}#{number}"
-        if not _pr_matches_filter(repo, number, pr_filter):
-            continue
-        if not _worktree_matches_pr(worktree, branch, local_head, found.get("headRefOid") or "", grp.get("upstream", "")):
-            results.append({"pr_key": pr_key, "action": "skipped", "why": "PR head does not match local worktree history"})
-            continue
-
         seen_keys.add(pr_key)
         existing = get_pr_watch(store, pr_key)
-        owner, busy_reason = pick_owner_terminal(grp, preferred_terminal=(existing or {}).get("terminal"))
-        owner_addr = owner["address"] if owner else None
-
         try:
             details = fetch_pr_fn(repo, number)
         except Exception as e:
-            err = f"{pr_key}: {e}"
-            errors.append(err)
+            errors.append(f"{pr_key}: {e}")
             if not dry_run and existing:
                 upsert_pr_watch(store, pr_key, last_error=str(e)[:300], last_checked_at=now)
             results.append({"pr_key": pr_key, "terminal": owner_addr, "action": "error", "error": str(e)})
-            continue
+            return
 
         pr_reviews_on = eff_watch_reviews and (bool(existing.get("watch_reviews", 1)) if existing else True)
         pr_comments_on = eff_watch_comments and (bool(existing.get("watch_comments", 1)) if existing else True)
@@ -1407,13 +1525,16 @@ def _run_pr_watch_unlocked(
         )
         summary = summarize_issues(ev)
 
-        prev_sha = (existing or {}).get("last_notified_sha")
-        prev_fp = (existing or {}).get("last_notified_fingerprint")
-        prev_notified_at = int((existing or {}).get("last_notified_at") or 0)
-        notify_rounds = int((existing or {}).get("notify_rounds") or 0)
-        total_rounds = int((existing or {}).get("total_rounds") or 0)
-        paused = bool((existing or {}).get("paused"))
-        green_notified_sha = (existing or {}).get("green_notified_sha")
+        old = existing or {}
+        prev_state = old.get("state")
+        prev_sha = old.get("last_notified_sha")
+        prev_fp = old.get("last_notified_fingerprint")
+        prev_term = old.get("last_notified_terminal")
+        prev_notified_at = int(old.get("last_notified_at") or 0)
+        notify_rounds = int(old.get("notify_rounds") or 0)
+        total_rounds = int(old.get("total_rounds") or 0)
+        paused = bool(old.get("paused"))
+        green_notified_sha = old.get("green_notified_sha")
 
         # Reset per-SHA round counter whenever the PR moves to a new commit.
         if prev_sha and ev["head_sha"] and prev_sha != ev["head_sha"]:
@@ -1422,12 +1543,12 @@ def _run_pr_watch_unlocked(
         base_record: dict[str, Any] = {
             "repo": repo,
             "number": number,
-            "url": ev["url"] or found.get("url") or "",
-            "title": ev["title"] or found.get("title") or f"PR #{number}",
-            "branch": branch,
+            "url": ev["url"] or old.get("url") or f"https://github.com/{repo}/pull/{number}",
+            "title": ev["title"] or old.get("title") or f"PR #{number}",
+            "branch": ev["branch"] or old.get("branch") or "",
             "base_branch": ev["base_branch"],
-            "worktree": worktree,
-            "terminal": owner_addr,
+            "worktree": worktree or old.get("worktree"),
+            "terminal": record_terminal,
             "head_sha": ev["head_sha"],
             "is_draft": 1 if ev["is_draft"] else 0,
             "mergeable": ev["mergeable"],
@@ -1443,25 +1564,69 @@ def _run_pr_watch_unlocked(
         }
 
         def save_watch(**overrides: Any) -> None:
-            upsert_pr_watch(store, pr_key, **{**base_record, **overrides})
+            rec = {**base_record, **overrides}
+            if rec.get("state") != prev_state and rec.get("state") not in ("notified", "escalated"):
+                _log(f"{pr_key}: {prev_state or 'new'} -> {rec.get('state')} ({rec.get('summary')})")
+            upsert_pr_watch(store, pr_key, **rec)
+
+        def result(action: str, **extra: Any) -> None:
+            results.append({"pr_key": pr_key, "terminal": owner_addr, "action": action, "summary": summary, **extra})
+
+        # A stacked PR: watch the PRs under it too, so their failures don't go unseen.
+        stack: list[dict[str, Any]] | None = None
+        base = ev["base_branch"]
+        if ev["pr_state"] == "OPEN" and base not in STACK_ROOT_BRANCHES and (
+            not existing or old.get("head_sha") != ev["head_sha"] or old.get("base_branch") != base
+        ):
+            stack = find_pr_stack(repo, base, find_pr_fn)
+            for p in stack if not dry_run else []:
+                p_key = f"{repo}#{int(p['number'])}"
+                if not get_pr_watch(store, p_key):
+                    upsert_pr_watch(
+                        store,
+                        p_key,
+                        repo=repo,
+                        number=int(p["number"]),
+                        url=p.get("url") or f"https://github.com/{repo}/pull/{p['number']}",
+                        title=p.get("title") or f"PR #{p['number']}",
+                        branch=p.get("headRefName") or "",
+                        base_branch=p.get("baseRefName") or "",
+                        head_sha=p.get("headRefOid") or "",
+                        is_draft=1 if p.get("isDraft") else 0,
+                        state="watching",
+                        summary=f"Watching (under #{number})",
+                    )
+                    _log(f"watching {p_key}: PR #{number} is stacked on it")
+
+        def escalate(reason: str) -> None:
+            already = prev_state == "escalated" and old.get("last_issue_fingerprint") == ev["issue_fingerprint"]
+            if not dry_run:
+                save_watch(state="escalated", summary=f"Needs you · {summary}")
+                if not already:
+                    task = store.by_terminal(owner_addr) if owner_addr else None
+                    if task:
+                        store.update(task["id"], needs_you=f"PR #{number}: {reason} ({summary[:120]})")
+                    alert(f"PR #{number} needs you", f"{reason}. {summary}"[:240])
+                    _log(f"escalated {pr_key}: {reason}")
+            result("escalated", why=reason)
 
         if ev["pr_state"] != "OPEN":
             if not dry_run:
-                save_watch(state="closed", summary=f"PR {ev['pr_state'].lower()}")
+                save_watch(state="closed", terminal=None, summary=f"PR {ev['pr_state'].lower()}")
             results.append({"pr_key": pr_key, "terminal": owner_addr, "action": "closed", "summary": ev["pr_state"]})
-            continue
+            return
 
         if paused and not force:
             if not dry_run:
                 save_watch(state="paused")
-            results.append({"pr_key": pr_key, "terminal": owner_addr, "action": "paused", "summary": summary})
-            continue
+            result("paused")
+            return
 
         if ev["is_draft"] and not watch_drafts and not force:
             if not dry_run:
                 save_watch(state="watching", summary=f"Draft · {summary}")
-            results.append({"pr_key": pr_key, "terminal": owner_addr, "action": "skipped_draft", "summary": summary})
-            continue
+            result("skipped_draft")
+            return
 
         if ev["is_green"]:
             if not dry_run:
@@ -1471,15 +1636,15 @@ def _run_pr_watch_unlocked(
                     if task:
                         store.update(task["id"], note=f"PR #{number} is green!", needs_you=None)
                     _log(f"{pr_key} is green at {ev['head_sha'][:7]} (after {total_rounds} rounds)")
-            results.append({"pr_key": pr_key, "terminal": owner_addr, "action": "green", "summary": summary})
-            continue
+            result("green")
+            return
 
         if not ev["has_actionable"]:
             state = "pending" if ev["pending_checks"] or ev["mergeable_unknown"] or ev.get("checks_starting") else "watching"
             if not dry_run:
                 save_watch(state=state)
-            results.append({"pr_key": pr_key, "terminal": owner_addr, "action": state, "summary": summary})
-            continue
+            result(state)
+            return
 
         # Actionable issues exist! Decide whether to wait, dedup, escalate, or notify.
         has_new_comments = bool(ev.get("actionable_comments"))
@@ -1495,132 +1660,84 @@ def _run_pr_watch_unlocked(
             # Wait for in-progress CI jobs to finish so CI failures + automated review findings batch into one prompt.
             if not dry_run:
                 save_watch(state="pending", summary=f"Waiting on CI · {summary}")
-            results.append(
-                {
-                    "pr_key": pr_key,
-                    "terminal": owner_addr,
-                    "action": "waiting_ci",
-                    "why": "non-preview CI checks still running before sending automated review findings",
-                    "summary": summary,
-                }
-            )
-            continue
+            result("waiting_ci", why="non-preview CI checks still running before sending automated review findings")
+            return
 
-        if not force and prev_fp and ev["issue_fingerprint"] == prev_fp and prev_sha == ev["head_sha"]:
-            if not dry_run:
-                save_watch(state="notified")
-            results.append(
-                {
-                    "pr_key": pr_key,
-                    "terminal": owner_addr,
-                    "action": "deduped",
-                    "why": f"already notified for commit {ev['head_sha'][:7]} with identical issues",
-                    "summary": summary,
-                }
-            )
-            continue
+        # Same commit, same issues, same agent: wait while it works and for a while after, then
+        # follow up once (the per-SHA round limit below then escalates). A new agent is told afresh.
+        follow_up = False
+        if (
+            not force
+            and prev_fp
+            and ev["issue_fingerprint"] == prev_fp
+            and prev_sha == ev["head_sha"]
+            and owner_addr
+            and (not prev_term or prev_term == owner_addr)
+        ):
+            if busy_reason or now - prev_notified_at < FOLLOWUP_AFTER_SEC * 1000:
+                if not dry_run:
+                    save_watch(state="escalated" if prev_state == "escalated" else "notified")
+                result("deduped", why=f"already notified for commit {ev['head_sha'][:7]} with identical issues")
+                return
+            follow_up = True
 
         if busy_reason and not dry_run:
             save_watch(state="action_needed")
-            results.append(
-                {
-                    "pr_key": pr_key,
-                    "terminal": owner_addr,
-                    "action": "deferred_busy",
-                    "why": busy_reason,
-                    "summary": summary,
-                }
-            )
-            continue
+            result("deferred_busy", why=busy_reason)
+            return
 
         if (
             not has_new_comments
-            and _local_ahead_of_pr(worktree, branch, local_head, ev["head_sha"])
+            and _local_ahead_of_pr(worktree, ev["branch"], local_head, ev["head_sha"])
             and prev_sha == ev["head_sha"]
             and not force
         ):
             if not dry_run:
                 save_watch(state="action_needed", summary=f"Unpushed local commits · {summary}")
-            results.append(
-                {
-                    "pr_key": pr_key,
-                    "terminal": owner_addr,
-                    "action": "deferred_unpushed",
-                    "why": "local branch already has unpushed commits ahead of PR HEAD",
-                    "summary": summary,
-                }
-            )
-            continue
+            result("deferred_unpushed", why="local branch already has unpushed commits ahead of PR HEAD")
+            return
 
         if (
             not force
             and not has_new_comments
             and prev_sha == ev["head_sha"]
+            and (not prev_term or prev_term == owner_addr)
             and prev_notified_at
             and (now - prev_notified_at) < MIN_NOTIFY_COOLDOWN_SEC * 1000
         ):
             if not dry_run:
                 save_watch(state="notified")
-            results.append(
-                {
-                    "pr_key": pr_key,
-                    "terminal": owner_addr,
-                    "action": "cooldown",
-                    "why": f"within {MIN_NOTIFY_COOLDOWN_SEC}s cooldown on {ev['head_sha'][:7]}",
-                    "summary": summary,
-                }
-            )
-            continue
+            result("cooldown", why=f"within {MIN_NOTIFY_COOLDOWN_SEC}s cooldown on {ev['head_sha'][:7]}")
+            return
 
         # New human PR comments on the same SHA shouldn't hit the per-SHA CI retry cap (still capped by MAX_TOTAL_ROUNDS).
         per_sha_exceeded = (notify_rounds >= MAX_ROUNDS_PER_SHA) and not has_new_comments
         if not force and (per_sha_exceeded or total_rounds >= MAX_TOTAL_ROUNDS):
-            reason = (
+            escalate(
                 f"Reached {MAX_TOTAL_ROUNDS} auto-fix rounds on PR #{number}"
                 if total_rounds >= MAX_TOTAL_ROUNDS
                 else f"Still failing after {notify_rounds} rounds on {ev['head_sha'][:7]}"
             )
-            if not dry_run:
-                save_watch(state="escalated", summary=f"Needs you · {summary}")
-                if owner_addr:
-                    task = store.by_terminal(owner_addr)
-                    if task:
-                        store.update(task["id"], needs_you=f"PR #{number}: {reason} ({summary[:120]})")
-                _log(f"escalated {pr_key}: {reason}")
-            results.append(
-                {
-                    "pr_key": pr_key,
-                    "terminal": owner_addr,
-                    "action": "escalated",
-                    "why": reason,
-                    "summary": summary,
-                }
-            )
-            continue
+            return
+
+        if not owner_addr:
+            escalate(f"No live agent works on PR #{number} or its stack")
+            return
 
         # Re-verify target terminal state right before sending to avoid racing with user or new turns.
-        if not owner_addr:
-            results.append({"pr_key": pr_key, "action": "skipped", "why": "no owning terminal"})
-            continue
-
         if not dry_run:
             fresh = lookup_terminal(owner_addr)
             if not fresh or not _is_local_agent(fresh):
-                results.append({"pr_key": pr_key, "terminal": owner_addr, "action": "skipped", "why": "terminal no longer a live agent"})
-                continue
+                result("skipped", why="terminal no longer a live agent")
+                return
             _, fresh_state = _terminal_agent_and_state(fresh)
             if fresh_state in ("working", "blocked"):
                 save_watch(state="action_needed")
-                results.append(
-                    {
-                        "pr_key": pr_key,
-                        "terminal": owner_addr,
-                        "action": "deferred_busy",
-                        "why": f"terminal {owner_addr} became {fresh_state}",
-                        "summary": summary,
-                    }
-                )
-                continue
+                result("deferred_busy", why=f"terminal {owner_addr} became {fresh_state}")
+                return
+
+        if ev["has_conflict"] and stack is None and base not in STACK_ROOT_BRANCHES:
+            stack = find_pr_stack(repo, base, find_pr_fn)
 
         # Fetch failed job logs for up to MAX_FAILED_LOG_JOBS failing checks.
         job_logs: dict[str, str] = {}
@@ -1631,23 +1748,20 @@ def _run_pr_watch_unlocked(
 
         next_round = notify_rounds + 1
         next_total = total_rounds + 1
-        message = build_agent_message(repo, number, ev, job_logs=job_logs, round_num=next_total)
+        message = build_agent_message(
+            repo, number, ev, job_logs=job_logs, round_num=next_total, stack=stack, follow_up=follow_up, via=via
+        )
 
         if dry_run:
-            results.append(
-                {
-                    "pr_key": pr_key,
-                    "terminal": owner_addr,
-                    "busy_reason": busy_reason,
-                    "action": "would_notify",
-                    "round": next_total,
-                    "head_sha": ev["head_sha"],
-                    "fingerprint": ev["issue_fingerprint"],
-                    "summary": summary,
-                    "message": message,
-                }
+            result(
+                "would_notify",
+                busy_reason=busy_reason,
+                round=next_total,
+                head_sha=ev["head_sha"],
+                fingerprint=ev["issue_fingerprint"],
+                message=message,
             )
-            continue
+            return
 
         try:
             sender(owner_addr, message)
@@ -1656,7 +1770,7 @@ def _run_pr_watch_unlocked(
             errors.append(err)
             save_watch(state="action_needed", last_error=err[:300])
             results.append({"pr_key": pr_key, "terminal": owner_addr, "action": "send_failed", "error": err})
-            continue
+            return
 
         next_handled = dict(handled_comments)
         for cm in ev.get("actionable_comments") or []:
@@ -1668,6 +1782,7 @@ def _run_pr_watch_unlocked(
             last_notified_sha=ev["head_sha"],
             last_notified_fingerprint=ev["issue_fingerprint"],
             last_notified_at=now,
+            last_notified_terminal=owner_addr,
             handled_comment_ids=next_handled,
             notify_rounds=next_round if not has_new_comments or ev["has_conflict"] or ev["failed_checks"] else notify_rounds,
             total_rounds=next_total,
@@ -1682,195 +1797,85 @@ def _run_pr_watch_unlocked(
                 note=f"PR #{number} CI fix sent (round {next_total}): {summary[:100]}",
             )
         _log(f"notified {owner_addr} for {pr_key} @ {ev['head_sha'][:7]} (round {next_total}): {summary}")
-        results.append(
-            {
-                "pr_key": pr_key,
-                "terminal": owner_addr,
-                "action": "notified",
-                "round": next_total,
-                "head_sha": ev["head_sha"],
-                "fingerprint": ev["issue_fingerprint"],
-                "summary": summary,
-            }
+        result("notified", round=next_total, head_sha=ev["head_sha"], fingerprint=ev["issue_fingerprint"])
+
+    # 1. PRs on branches that live agents have checked out.
+    for grp in groups:
+        repo = grp["repo"]
+        branch = grp["branch"]
+        worktree = grp["worktree"]
+        local_head = grp["head_sha"]
+
+        try:
+            found = find_pr_fn(repo, branch)
+        except Exception as e:
+            errors.append(f"{repo}:{branch}: {e}")
+            results.append({"repo": repo, "branch": branch, "action": "error", "error": str(e)})
+            continue
+
+        if not found:
+            continue
+        number = int(found["number"])
+        pr_key = f"{repo}#{number}"
+        if not _pr_matches_filter(repo, number, pr_filter):
+            continue
+        if not _worktree_matches_pr(worktree, branch, local_head, found.get("headRefOid") or "", grp.get("upstream", "")):
+            results.append({"pr_key": pr_key, "action": "skipped", "why": "PR head does not match local worktree history"})
+            continue
+
+        existing = get_pr_watch(store, pr_key)
+        owner, busy_reason = pick_owner_terminal(grp, preferred_terminal=(existing or {}).get("terminal"))
+        owner_addr = owner["address"] if owner else None
+        process(
+            repo,
+            number,
+            worktree=worktree,
+            local_head=local_head,
+            owner_addr=owner_addr,
+            busy_reason=busy_reason,
+            record_terminal=owner_addr,
         )
 
-    # Also include explicitly-watched PRs whose bound terminal is live even if not on a matching worktree branch.
-    live_by_addr = {t["address"]: t for t in terminals if _is_local_agent(t)}
-    explicit_targets: list[dict[str, Any]] = []
-    for row in list_pr_watches(store, include_closed=False):
-        if row["pr_key"] in seen_keys:
-            continue
-        if not _pr_matches_filter(row["repo"], int(row["number"]), pr_filter):
+    # 2. Other watched PRs: bound to a live agent by hand, or with no live agent (re-read every few
+    # minutes; their messages go to a live agent in the same stack, else Anil is told).
+    rows = list_pr_watches(store, include_closed=False)
+    for row in rows:
+        pr_key = row["pr_key"]
+        if pr_key in seen_keys or not _pr_matches_filter(row["repo"], int(row["number"]), pr_filter):
             continue
         term_addr = row.get("terminal")
-        if terminal_filter and term_addr != terminal_filter:
-            continue
-        if not term_addr or term_addr not in live_by_addr:
-            continue
-        t = live_by_addr[term_addr]
-        app, st = _terminal_agent_and_state(t)
-        explicit_targets.append(
-            {
-                "repo": row["repo"],
-                "number": int(row["number"]),
-                "branch": row.get("branch") or "",
-                "worktree": row.get("worktree") or "",
-                "head_sha": "",
-                "terminal": term_addr,
-                "busy_reason": f"agent {term_addr} is {st}" if st in ("working", "blocked") else None,
-            }
-        )
-
-    for target in explicit_targets:
-        repo = target["repo"]
-        number = target["number"]
-        pr_key = f"{repo}#{number}"
-        seen_keys.add(pr_key)
-        existing = get_pr_watch(store, pr_key)
-        owner_addr = target["terminal"]
-        busy_reason = target["busy_reason"]
-        try:
-            details = fetch_pr_fn(repo, number)
-        except Exception as e:
-            err = f"{pr_key}: {e}"
-            errors.append(err)
-            if not dry_run and existing:
-                upsert_pr_watch(store, pr_key, last_error=str(e)[:300], last_checked_at=now)
-            results.append({"pr_key": pr_key, "terminal": owner_addr, "action": "error", "error": str(e)})
-            continue
-
-        pr_reviews_on = eff_watch_reviews and (bool(existing.get("watch_reviews", 1)) if existing else True)
-        pr_comments_on = eff_watch_comments and (bool(existing.get("watch_comments", 1)) if existing else True)
-        handled_comments = _parse_handled_comments((existing or {}).get("handled_comment_ids"))
-        ev = parse_pr_evaluation(
-            details,
-            watch_reviews=pr_reviews_on,
-            watch_comments=pr_comments_on,
-            handled_comments=handled_comments,
-        )
-        summary = summarize_issues(ev)
-        paused = bool((existing or {}).get("paused"))
-        if ev["pr_state"] != "OPEN":
-            if not dry_run:
-                upsert_pr_watch(store, pr_key, state="closed", summary=f"PR {ev['pr_state'].lower()}", last_checked_at=now)
-            results.append({"pr_key": pr_key, "terminal": owner_addr, "action": "closed", "summary": ev["pr_state"]})
-            continue
-        if paused and not force:
-            if not dry_run:
-                upsert_pr_watch(
-                    store,
-                    pr_key,
-                    head_sha=ev["head_sha"],
-                    checks_summary=ev["checks_summary"],
-                    review_summary=ev["review_summary"],
-                    state="paused",
-                    summary=summary,
-                    last_checked_at=now,
-                )
-            results.append({"pr_key": pr_key, "terminal": owner_addr, "action": "paused", "summary": summary})
-            continue
-        if ev["is_green"]:
-            if not dry_run:
-                upsert_pr_watch(
-                    store,
-                    pr_key,
-                    head_sha=ev["head_sha"],
-                    checks_summary=ev["checks_summary"],
-                    review_summary=ev["review_summary"],
-                    state="green",
-                    green_notified_sha=ev["head_sha"],
-                    summary=summary,
-                    last_checked_at=now,
-                )
-            results.append({"pr_key": pr_key, "terminal": owner_addr, "action": "green", "summary": summary})
-            continue
-        if not ev["has_actionable"]:
-            st = "pending" if ev["pending_checks"] or ev["mergeable_unknown"] or ev.get("checks_starting") else "watching"
-            if not dry_run:
-                upsert_pr_watch(
-                    store,
-                    pr_key,
-                    head_sha=ev["head_sha"],
-                    checks_summary=ev["checks_summary"],
-                    review_summary=ev["review_summary"],
-                    state=st,
-                    summary=summary,
-                    last_checked_at=now,
-                )
-            results.append({"pr_key": pr_key, "terminal": owner_addr, "action": st, "summary": summary})
-            continue
-        prev_sha = (existing or {}).get("last_notified_sha")
-        prev_fp = (existing or {}).get("last_notified_fingerprint")
-        if not force and prev_fp and ev["issue_fingerprint"] == prev_fp and prev_sha == ev["head_sha"]:
-            if not dry_run:
-                upsert_pr_watch(store, pr_key, state="notified", summary=summary, last_checked_at=now)
-            results.append({"pr_key": pr_key, "terminal": owner_addr, "action": "deduped", "summary": summary})
-            continue
-        if busy_reason and not dry_run:
-            upsert_pr_watch(store, pr_key, state="action_needed", summary=summary, last_checked_at=now)
-            results.append({"pr_key": pr_key, "terminal": owner_addr, "action": "deferred_busy", "why": busy_reason, "summary": summary})
-            continue
-        next_total = int((existing or {}).get("total_rounds") or 0) + 1
-        job_logs = {}
-        for check in ev["failed_checks"][:MAX_FAILED_LOG_JOBS]:
-            snippet = fetch_log_fn(repo, check)
-            if snippet:
-                job_logs[check["name"]] = snippet
-        message = build_agent_message(repo, number, ev, job_logs=job_logs, round_num=next_total)
-        if dry_run:
-            results.append({"pr_key": pr_key, "terminal": owner_addr, "action": "would_notify", "summary": summary, "message": message})
-            continue
-        try:
-            sender(owner_addr, message)
-        except Exception as e:
-            err = f"hc send {owner_addr} failed: {e}"
-            errors.append(err)
-            upsert_pr_watch(store, pr_key, state="action_needed", last_error=err[:300], last_checked_at=now)
-            results.append({"pr_key": pr_key, "terminal": owner_addr, "action": "send_failed", "error": err})
-            continue
-        next_handled = dict(handled_comments)
-        for cm in ev.get("actionable_comments") or []:
-            if cm.get("id"):
-                next_handled[cm["id"]] = cm.get("updated_at") or ""
-        upsert_pr_watch(
-            store,
-            pr_key,
-            head_sha=ev["head_sha"],
-            checks_summary=ev["checks_summary"],
-            review_summary=ev["review_summary"],
-            last_issue_fingerprint=ev["issue_fingerprint"],
-            state="notified",
-            last_notified_sha=ev["head_sha"],
-            last_notified_fingerprint=ev["issue_fingerprint"],
-            last_notified_at=now,
-            handled_comment_ids=next_handled,
-            total_rounds=next_total,
-            summary=f"Notified (round {next_total}) · {summary}",
-            last_checked_at=now,
-        )
-        results.append({"pr_key": pr_key, "terminal": owner_addr, "action": "notified", "round": next_total, "summary": summary})
-
-    # Check previously watched PRs that are no longer tied to a live session -> mark closed if merged/closed.
-    if not pr_filter and not terminal_filter and not dry_run:
-        live_addrs = {t["address"] for t in terminals if _is_local_agent(t)}
-        for row in list_pr_watches(store, include_closed=False):
-            if row["pr_key"] in seen_keys:
+        if term_addr and term_addr in live_by_addr:
+            if terminal_filter and term_addr != terminal_filter:
                 continue
-            if row.get("terminal") and row["terminal"] not in live_addrs:
-                # Re-check PR state if it hasn't been checked in 5 minutes.
-                last_chk = int(row.get("last_checked_at") or 0)
-                if now - last_chk >= 300_000:
-                    try:
-                        details = fetch_pr_fn(row["repo"], int(row["number"]))
-                        st = (details.get("state") or "OPEN").upper()
-                        if st != "OPEN":
-                            upsert_pr_watch(store, row["pr_key"], terminal=None, state="closed", summary=f"PR {st.lower()}", last_checked_at=now)
-                        else:
-                            upsert_pr_watch(store, row["pr_key"], terminal=None, last_checked_at=now)
-                    except Exception:
-                        upsert_pr_watch(store, row["pr_key"], terminal=None, last_checked_at=now)
-                else:
-                    upsert_pr_watch(store, row["pr_key"], terminal=None)
+            process(
+                row["repo"],
+                int(row["number"]),
+                worktree=row.get("worktree") or "",
+                local_head="",
+                owner_addr=term_addr,
+                busy_reason=busy_of(term_addr),
+                record_terminal=term_addr,
+            )
+            continue
+        if terminal_filter:
+            continue
+        if not pr_filter and now - int(row.get("last_checked_at") or 0) < UNOWNED_REFRESH_SEC * 1000:
+            if term_addr and not dry_run:
+                upsert_pr_watch(store, pr_key, terminal=None)
+            continue
+        owner_row = _stack_owner(rows, row, set(live_by_addr))
+        owner_addr = owner_row["terminal"] if owner_row else None
+        worktree = row.get("worktree") or (find_branch_worktree(owner_row.get("worktree"), row["branch"]) if owner_row else None) or ""
+        process(
+            row["repo"],
+            int(row["number"]),
+            worktree=worktree,
+            local_head="",
+            owner_addr=owner_addr,
+            busy_reason=busy_of(owner_addr),
+            record_terminal=None,
+            via={"number": int(owner_row["number"]), "worktree": worktree} if owner_row else None,
+        )
 
     if not dry_run:
         store.set_meta("pr_watch_last_run", str(now))
