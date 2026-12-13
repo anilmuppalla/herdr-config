@@ -163,6 +163,7 @@ export default class Tabs extends View {
     const more = section([
       row("card-sources", icon("mods/my-sources/link.svg"), "Sources", () => openPanel("sources")),
       row("card-schedules", icon("mods/my-schedules/clock.svg"), "Schedules", () => openPanel("schedules")),
+      row("card-notes", icon("mods/my-notes/notes.svg"), "Notes", () => openPanel("notes")),
     ]);
     const card = v_flex().flex_none().rounded(14).border(1).border_color(t.border).bg(t.background)
       .child(top).child(div().h(1).bg(t.border)).child(git).child(div().h(1).bg(t.border)).child(more);

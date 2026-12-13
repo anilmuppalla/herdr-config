@@ -320,3 +320,17 @@ test("third pass: Code on two separate code spans wraps them instead of breaking
   const t = "`a` and `b`";
   assert.equal(format.apply(t, format.code(t, { start: 0, end: t.length })), "`` `a` and `b` ``");
 });
+
+// Seen in the app 2026-12-12: the closed side panel's card listed Sources and Schedules but
+// not Notes, so a closed panel had no way back to notes.
+test("the closed panel's card has a Notes row that opens Notes", async () => {
+  world.props = { part: "panel-head" };
+  world.layout = { id: "root", type: "row", children: [{ id: "panel", type: "column", size: { px: 44 }, children: [
+    { id: "panel-head", type: "block" }, { id: "panel-body", type: "stack", hidden: true, active: "files", children: [] }] }] };
+  world.spaces = [{ id: "s1", active: true, folder: "/x", machine: null, tabs: [] }];
+  const c = cx(), tabs = new Tabs();
+  tabs.init({ part: "panel-head" }, c);
+  await settle(c);
+  click(tabs.render(c), "card-notes", c);
+  assert.ok(world.runs.some(([n, a]) => n === "layout.select" && a.child === "notes"));
+});
