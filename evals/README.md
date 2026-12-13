@@ -25,7 +25,7 @@ Codex and Cursor each write it, so an eval can check that a script treats all th
 | `new-terminal-in-space-folder.test.mjs` | A new terminal in `general-code` opened in a worktree, not `main` |
 | `three-agents.test.mjs`, `test_three_agents.py` | Mods must work with Claude Code, Codex and Cursor; the OPE-54 Cursor PRs were missing from the PRs panel |
 | `test_agent_code_in_one_place.py` | Mods each found sessions their own way and covered different agents |
-| `notes.test.mjs` | "add a rich markdown editor to the side panel": the Notes panel, its autosave, toolbar and conflict handling |
+| `notes.test.mjs` | "add a rich markdown editor to the side panel", "notes also should be associated with the spaces", Obsidian and sending a note to an agent: the Notes panel, its autosave, toolbar, conflicts, space folders, Open in Obsidian and Send to agent |
 | `panel-several-open.test.mjs` | "the side panel can only open one of the panes": several panels open at once, the closed panel stays the icon rail |
 | `panel-icon-bar.test.mjs` | The open side panel's buttons scrolled sideways; icons only, and "the one selected should be obvious" |
 | `test_session_finder.py`, the review section of `three-agents.test.mjs` | Review findings on the shared session finder, the board, reopen and the reply viewer |

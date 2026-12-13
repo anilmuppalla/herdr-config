@@ -1,5 +1,9 @@
 // Notes in the right side panel. Each note is a Markdown file in ~/notes, so any other
-// editor can open it too. The editor highlights Markdown as you type (headings and bold in
+// editor can open it too; ~/notes is an Obsidian vault and Open in Obsidian opens the note
+// there. Each space has its own folder, ~/notes/<space name>, linked by the space's id in
+// ~/notes/.spaces.json so a rename keeps it; the panel shows the active space's notes.
+// Send to agent types a reference to the note into the focused agent's prompt, without
+// pressing Enter, for Claude Code, Codex and Cursor alike. The editor highlights Markdown as you type (headings and bold in
 // bold, code, lists, quotes and links in color), the toolbar and cmd-b / cmd-i / cmd-k
 // format the selection, Split shows a live preview under the editor, Preview shows only the
 // rendered note (cmd-e cycles Edit, Split, Preview), and every change is saved about a
@@ -7,7 +11,7 @@
 // overwritten: a banner offers Reload or Keep mine.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, EditorState, Editor, InputState, Input, TextView } from "gpui-base";
-import { exec, home, theme, settings, readTextFile, writeTextFile, nextCommand, checking } from "herdr";
+import { exec, home, theme, settings, readTextFile, writeTextFile, nextCommand, checking, spaces, agents, focused, run, notify } from "herdr";
 import * as format from "./format.js";
 
 export const SAVE_MS = 800;
@@ -16,6 +20,14 @@ const ICON = (name) => `mods/my-notes/${name}.svg`;
 
 export const notesDir = () => `${home()}/notes`;
 export const notePath = (name) => `${notesDir()}/${name}.md`;
+const mapPath = () => `${notesDir()}/.spaces.json`;
+const activeSpace = () => spaces().find((s) => s.active) ?? null;
+/** A note is named by its path under ~/notes without ".md": "Hello" or "<space folder>/Plan". */
+const baseName = (note) => note.split("/").pop();
+
+/** What Send to agent types: the note's path, which Claude Code, Codex and Cursor all read. */
+export const agentRef = (path) => (/\s/.test(path) ? `"${path}" ` : `${path} `);
+const copy = (text) => exec("sh", ["-c", 'printf %s "$1" | pbcopy', "copy", text]);
 
 /** A file name from what the person typed: no slashes or leading dots, no ".md". */
 export const cleanName = (raw) =>
@@ -34,7 +46,11 @@ const TOOLS = [
 
 export default class Notes extends View {
   init(_props, cx) {
-    this.notes = [];       // note names, most recently changed first
+    this.notes = [];       // every note, most recently changed first
+    this.spaceId = null;   // the space whose notes show
+    this.map = {};         // space id -> its folder in ~/notes
+    this.mapText = null;   // .spaces.json as last read or written
+    this.ready = false;
     this.current = null;   // open note's name
     this.saved = null;     // what the open note's file held when last read or written
     this.editor = null;
@@ -50,10 +66,9 @@ export default class Notes extends View {
     if (checking()) return;
     cx.spawn(async (cx) => {
       await exec("mkdir", ["-p", notesDir()]).catch(() => {});
-      await this.list();
-      const last = localStorage.getItem("current");
-      const open = this.notes.includes(last) ? last : this.notes[0];
-      if (open) await this.open(open, cx);
+      await this.loadMap();
+      await this.showSpace(cx);
+      this.ready = true;
       cx.notify();
       for (;;) {
         const command = await nextCommand();
@@ -70,15 +85,54 @@ export default class Notes extends View {
   }
 
   async list() {
-    try {
-      const r = await exec("/bin/ls", ["-1t", notesDir()]);
-      this.notes = r.stdout.split("\n").filter((f) => f.endsWith(".md")).map((f) => f.slice(0, -3));
-    } catch { this.notes = []; }
+    const r = await exec("sh", ["-c", 'cd "$1" 2>/dev/null && ls -1t -- *.md */*.md 2>/dev/null', "ls", notesDir()]).catch(() => null);
+    this.notes = (r?.stdout ?? "").split("\n").filter((f) => f.endsWith(".md") && !f.startsWith(".")).map((f) => f.slice(0, -3));
+  }
+
+  async loadMap() {
+    this.mapText = await readTextFile(mapPath()).catch(() => null);
+    try { this.map = JSON.parse(this.mapText ?? "{}") ?? {}; } catch { this.map = {}; }
+  }
+
+  /** The space's folder in ~/notes. With `create`, a space without one gets a folder named
+   *  after it (another space holding that name gets " 2"), linked by the space's id. */
+  async folderFor(space, create) {
+    if (!space) return null;
+    if (this.map[space.id] || !create) return this.map[space.id] ?? null;
+    for (let tries = 0; tries < 3; tries++) {
+      await this.loadMap();
+      if (this.map[space.id]) return this.map[space.id];
+      const taken = new Set(Object.values(this.map)), base = cleanName(space.name) || "space";
+      let folder = base;
+      for (let n = 2; taken.has(folder); n++) folder = `${base} ${n}`;
+      const next = { ...this.map, [space.id]: folder }, text = JSON.stringify(next, null, 2) + "\n";
+      try {
+        await writeTextFile(mapPath(), text, this.mapText);
+        this.map = next; this.mapText = text;
+        return folder;
+      } catch {} // written meanwhile: read it again and retry
+    }
+    return null;
+  }
+
+  /** The notes that belong to the shown space (with no spaces, the notes at the top). */
+  spaceNotes() {
+    if (!this.spaceId) return this.notes.filter((n) => !n.includes("/"));
+    const folder = this.map[this.spaceId];
+    return folder ? this.notes.filter((n) => n.startsWith(`${folder}/`)) : [];
+  }
+
+  /** Shows the active space's last note, or its first, or none. */
+  async showSpace(cx) {
+    this.spaceId = activeSpace()?.id ?? null;
+    await this.list();
+    const mine = this.spaceNotes(), last = localStorage.getItem(`current:${this.spaceId}`);
+    await this.open(mine.includes(last) ? last : mine[0] ?? null, cx, { focus: false });
   }
 
   /** Opens a note. While the open note has a conflict it stays open until Reload or Keep
    *  mine, so its unsaved edits can't be dropped by switching away. */
-  async open(name, cx, { discard = false } = {}) {
+  async open(name, cx, { discard = false, focus = true } = {}) {
     this.picking = false;
     if (this.conflict && !discard) return cx?.notify();
     const token = ++this.opening;
@@ -86,7 +140,7 @@ export default class Notes extends View {
       await this.save();
       if (this.conflict) return cx?.notify(); // the save found an external edit: stay
     }
-    const text = await readTextFile(notePath(name)).catch(() => null);
+    const text = name ? await readTextFile(notePath(name)).catch(() => null) : null;
     // Save what was typed while the next note loaded before letting go of this one.
     while (!discard && !this.conflict && this.editor && this.editor.value() !== (this.saved ?? "")) await this.save();
     if (token !== this.opening || (this.conflict && !discard)) return cx?.notify();
@@ -94,9 +148,9 @@ export default class Notes extends View {
     this.current = name;
     this.saved = text; // null: the file is absent, and the first save creates it
     this.conflict = false;
-    this.editor = this.makeEditor(text ?? "");
-    localStorage.setItem("current", name);
-    if (!this.preview) this.editor.focus();
+    this.editor = name ? this.makeEditor(text ?? "") : null;
+    if (name) localStorage.setItem(`current:${this.spaceId}`, name);
+    if (focus && !this.preview) this.editor?.focus();
     cx?.notify();
   }
 
@@ -154,12 +208,14 @@ export default class Notes extends View {
     this.naming?.release();
     this.naming = null;
     if (!name) return cx.notify();
-    if (!this.notes.includes(name)) {
-      await exec("mkdir", ["-p", notesDir()]).catch(() => {});
-      await writeTextFile(notePath(name), `# ${name}\n\n`, null).catch(() => {});
-      this.notes.unshift(name);
+    const folder = await this.folderFor(activeSpace(), true);
+    const note = folder ? `${folder}/${name}` : name;
+    if (!this.notes.includes(note)) {
+      await exec("mkdir", ["-p", folder ? `${notesDir()}/${folder}` : notesDir()]).catch(() => {});
+      await writeTextFile(notePath(note), `# ${name}\n\n`, null).catch(() => {});
+      this.notes.unshift(note);
     }
-    await this.open(name, cx);
+    await this.open(note, cx);
     if (this.preview) this.setMode("edit");
     cx.notify();
   }
@@ -170,6 +226,36 @@ export default class Notes extends View {
     this.naming.on("submit", (_e, cx) => cx.spawn((cx) => this.create(this.naming?.value(), cx)));
     this.naming.focus();
     cx.notify();
+  }
+
+  async openInObsidian() {
+    if (!this.current) return;
+    await this.save();
+    await exec("open", [`obsidian://open?path=${encodeURIComponent(notePath(this.current))}`]).catch(() => {});
+  }
+
+  /** The agent to send to: the focused one, else the space's only agent. */
+  sendTarget() {
+    const list = agents(), here = list.find((a) => a.address === focused()?.terminal);
+    if (here) return here;
+    const mine = list.filter((a) => a.space === this.spaceId);
+    return mine.length === 1 ? mine[0] : null;
+  }
+
+  /** Types a reference to the note into the agent's prompt without pressing Enter: Herdr
+   *  pastes it from the clipboard (hc send would submit it), then the clipboard is put back. */
+  async sendToAgent(cx) {
+    if (!this.current) return;
+    const agent = this.sendTarget();
+    if (!agent) return notify({ title: "Which agent?", body: "Click the agent's pane, then Send to agent." });
+    await this.save();
+    const before = await exec("pbpaste", []).then((r) => r.stdout, () => "");
+    await copy(agentRef(notePath(this.current)));
+    run("pane.focus", { terminal: agent.address });
+    run("terminal.paste");
+    if (!before) return;
+    await cx.sleep(500);
+    await copy(before).catch(() => {});
   }
 
   get preview() { return this.mode === "preview"; }
@@ -207,17 +293,24 @@ export default class Notes extends View {
         .hover((s) => s.bg(t.hover))
         .on_click((_e, cx) => cx.spawn(async (cx) => { this.picking = !this.picking; if (this.picking) await this.list(); cx.notify(); }))
         .child(div().flex_1().min_w(0).truncate().text_size(13).font_semibold().text_color(t.foreground)
-          .child(this.current ?? "No notes yet"))
+          .child(this.current ? baseName(this.current) : "No notes yet"))
         .child(svg(ICON("chevron-down")).size(12).flex_none().text_color(t.dim)))
       .child(this.iconButton("new-note", "plus", (_e, cx) => this.startNaming(cx), t))
+      .when(Boolean(this.current), (el) => el
+        .child(this.iconButton("send-agent", "send", (_e, cx) => cx.spawn((cx) => this.sendToAgent(cx)), t).tooltip("Send to agent"))
+        .child(this.iconButton("open-obsidian", "external", (_e, cx) => cx.spawn(() => this.openInObsidian()), t).tooltip("Open in Obsidian")))
       .child(h_flex().p(2).gap(2).rounded(7).bg(t.surface)
         .child(segment("mode-edit", "Edit", this.mode === "edit"))
         .child(segment("mode-split", "Split", this.mode === "split"))
         .child(segment("mode-preview", "Preview", this.preview)));
   }
 
-  render() {
-    const t = theme();
+  render(cx) {
+    const t = theme(), space = activeSpace();
+    if (this.ready && (space?.id ?? null) !== this.spaceId) {
+      this.spaceId = space?.id ?? null; // so later renders don't start it again
+      cx.spawn((cx) => this.showSpace(cx));
+    }
     const root = v_flex().id("notes").size_full().min_h(0).gap(6).text_color(t.foreground).child(this.header(t));
 
     if (this.naming) {
@@ -228,19 +321,23 @@ export default class Notes extends View {
     }
 
     if (this.picking) {
-      return root.child(v_flex().id("note-list").flex_1().min_h(0).gap(1).overflow_y_scrollbar().children(
-        this.notes.length
-          ? this.notes.map((name) => div().id(`note-${name}`).h(28).flex_none().px(8).flex().items_center().rounded(6)
-              .cursor_pointer().truncate().text_size(13).hover((s) => s.bg(t.hover))
-              .when(name === this.current, (el) => el.bg(t.selected))
-              .on_click((_e, cx) => cx.spawn((cx) => this.open(name, cx)))
-              .child(name))
-          : [div().p(8).text_size(12).text_color(t.dim).child("No notes in ~/notes yet.")]));
+      const mine = this.spaceNotes(), others = this.notes.filter((n) => !mine.includes(n));
+      const heading = (label) => div().px(8).pt(8).pb(2).text_size(11).text_color(t.dim).child(label);
+      const row = (note) => h_flex().id(`note-${note}`).h(28).flex_none().px(8).gap(6).items_center().rounded(6)
+        .cursor_pointer().text_size(13).hover((s) => s.bg(t.hover))
+        .when(note === this.current, (el) => el.bg(t.selected))
+        .on_click((_e, cx) => cx.spawn((cx) => this.open(note, cx)))
+        .when(note.includes("/") && !mine.includes(note), (el) => el.child(div().flex_none().text_color(t.dim).child(note.split("/")[0])))
+        .child(div().flex_1().min_w(0).truncate().child(baseName(note)));
+      return root.child(v_flex().id("note-list").flex_1().min_h(0).gap(1).overflow_y_scrollbar()
+        .child(heading(space?.name ?? "Notes"))
+        .children(mine.length ? mine.map(row) : [div().px(8).py(4).text_size(12).text_color(t.dim).child("No notes for this space yet.")])
+        .when(others.length > 0, (el) => el.child(heading("Other notes")).children(others.map(row))));
     }
 
     if (!this.editor) {
       return root.child(v_flex().flex_1().items_center().justify_center().gap(8)
-        .child(div().text_size(13).text_color(t.muted).child("Notes are Markdown files in ~/notes."))
+        .child(div().text_size(13).text_color(t.muted).child(space ? `No notes for ${space.name} yet.` : "Notes are Markdown files in ~/notes."))
         .child(div().id("first-note").px(10).h(28).flex().items_center().rounded(6).bg(t.solid)
           .text_color(t.solid_foreground).text_size(13).cursor_pointer()
           .on_click((_e, cx) => this.startNaming(cx)).child("New note")));

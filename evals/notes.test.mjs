@@ -15,10 +15,12 @@ const DIR = "/home/test/notes";
 
 beforeEach(() => reset({
   files: { [`${DIR}/Ideas.md`]: "# Ideas\n\nfirst\n" },
-  exec: (cmd, args) => cmd === "/bin/ls" && args.at(-1) === DIR
-    ? { code: 0, stdout: Object.keys(world.files).filter((p) => p.startsWith(`${DIR}/`)).map((p) => p.slice(DIR.length + 1)).join("\n") + "\n", stderr: "" }
-    : null,
+  exec: (cmd, args) => (cmd === "sh" && args[2] === "ls" && args[3] === DIR ? { code: 0, stdout: listing(), stderr: "" } : null),
 }));
+
+// What listing ~/notes prints: notes at the top and in space folders, newest first.
+const listing = () => Object.keys(world.files).filter((p) => p.startsWith(`${DIR}/`) && p.endsWith(".md"))
+  .map((p) => p.slice(DIR.length + 1)).filter((p) => p.split("/").length <= 2 && !p.startsWith(".")).join("\n") + "\n";
 
 /** A context whose timers wait until the eval fires them. */
 function timedCx() {
@@ -360,4 +362,145 @@ test("Split is remembered and cmd-e cycles Edit, Split, Preview", async () => {
   view.init({}, c);
   await settle(c);
   assert.equal(view.mode, "preview");
+});
+
+// Feedback 2026-12-12: "the notes also should be associated with the spaces", "you'd create
+// a notes vault in obsidian", and a way to reference a note in an agent session. Passing:
+// each space has its own folder in ~/notes, linked by the space's id; Open in Obsidian opens
+// the note's file; Send to agent types a reference to the note into the agent's prompt.
+const SPACES = [
+  { id: "s1", name: "herdr-app-mods", active: true, folder: "/x", machine: null, tabs: [] },
+  { id: "s2", name: "general-code", active: false, folder: "/y", machine: null, tabs: [] },
+];
+const MAP = `${DIR}/.spaces.json`;
+const activate = (id) => world.spaces.forEach((s) => { s.active = s.id === id; });
+
+test("spaces: the panel shows the active space's notes and follows space switches", async () => {
+  world.spaces = structuredClone(SPACES);
+  world.files[MAP] = JSON.stringify({ s1: "herdr-app-mods" });
+  world.files[`${DIR}/herdr-app-mods/Plan.md`] = "plan\n";
+  const { c, view } = await openNotes();
+  assert.equal(view.current, "herdr-app-mods/Plan");
+  activate("s2");
+  view.render(c);
+  await settle(c);
+  assert.equal(view.current, null, "general-code has no notes yet");
+  assert.match(JSON.stringify(view.render(c).kids), /No notes for general-code yet/);
+  activate("s1");
+  view.render(c);
+  await settle(c);
+  assert.equal(view.current, "herdr-app-mods/Plan");
+});
+
+test("spaces: a new note in a space makes its folder and links it by the space's id", async () => {
+  world.spaces = structuredClone(SPACES);
+  const { c, view } = await openNotes();
+  await view.create("Idea", c);
+  assert.equal(world.files[`${DIR}/herdr-app-mods/Idea.md`], "# Idea\n\n");
+  assert.deepEqual(JSON.parse(world.files[MAP]), { s1: "herdr-app-mods" });
+  assert.ok(world.execs.some(([cmd, args]) => cmd === "mkdir" && args.at(-1) === `${DIR}/herdr-app-mods`));
+});
+
+test("spaces: a renamed space keeps its notes; two spaces with one name get two folders", async () => {
+  world.spaces = structuredClone(SPACES);
+  world.files[MAP] = JSON.stringify({ s1: "herdr-app-mods" });
+  world.files[`${DIR}/herdr-app-mods/Plan.md`] = "plan\n";
+  world.spaces[0].name = "renamed";
+  world.spaces[1].name = "herdr-app-mods";
+  const { c, view } = await openNotes();
+  assert.equal(view.current, "herdr-app-mods/Plan");
+  activate("s2");
+  view.render(c);
+  await settle(c);
+  await view.create("Other", c);
+  assert.equal(world.files[`${DIR}/herdr-app-mods 2/Other.md`], "# Other\n\n");
+});
+
+test("spaces: the note list shows this space's notes, then every other note", async () => {
+  world.spaces = structuredClone(SPACES);
+  world.files[MAP] = JSON.stringify({ s1: "herdr-app-mods", s2: "general-code" });
+  world.files[`${DIR}/herdr-app-mods/Plan.md`] = "plan\n";
+  world.files[`${DIR}/general-code/Bug.md`] = "bug\n";
+  const { c, view } = await openNotes();
+  click(view.render(c), "note-picker", c);
+  await settle(c);
+  const ui = view.render(c);
+  for (const id of ["note-herdr-app-mods/Plan", "note-Ideas", "note-general-code/Bug"]) assert.ok(byId(ui, id), id);
+  click(ui, "note-general-code/Bug", c);
+  await settle(c);
+  assert.equal(view.editor.value(), "bug\n");
+});
+
+test("switching spaces does not take the keyboard from the terminal", async () => {
+  world.spaces = structuredClone(SPACES);
+  world.files[MAP] = JSON.stringify({ s1: "herdr-app-mods", s2: "general-code" });
+  world.files[`${DIR}/herdr-app-mods/Plan.md`] = "plan\n";
+  world.files[`${DIR}/general-code/Bug.md`] = "bug\n";
+  const { c, view } = await openNotes();
+  let focused = 0;
+  activate("s2");
+  const make = view.makeEditor.bind(view);
+  view.makeEditor = (v) => { const e = make(v); e.focus = () => { focused++; }; return e; };
+  view.render(c);
+  await settle(c);
+  assert.equal(view.current, "general-code/Bug");
+  assert.equal(focused, 0);
+});
+
+test("Open in Obsidian saves, then opens the note's file through Obsidian", async () => {
+  const { c, view } = await openNotes();
+  type(view, c, "more\n");
+  click(view.render(c), "open-obsidian", c);
+  await settle(c);
+  assert.equal(world.files[`${DIR}/Ideas.md`], "# Ideas\n\nfirst\nmore\n");
+  const open = world.execs.find(([cmd]) => cmd === "open");
+  assert.deepEqual(open?.[1], [`obsidian://open?path=${encodeURIComponent(`${DIR}/Ideas.md`)}`]);
+});
+
+function sendWorld(app, terminal = "t1") {
+  world.spaces = structuredClone(SPACES);
+  world.agents = [{ address: "t1", app, space: "s1", status: "idle" }, { address: "t2", app: "codex", space: "s1", status: "idle" }];
+  world.focused = { space: "s1", terminal };
+  world.clipboard = "what I had copied";
+  const prev = world.exec;
+  world.exec = (cmd, args) => {
+    if (cmd === "pbpaste") return { code: 0, stdout: world.clipboard, stderr: "" };
+    if (cmd === "sh" && args[2] === "copy") { world.clipboard = args[3]; world.pasted ??= []; return { code: 0, stdout: "", stderr: "" }; }
+    return prev(cmd, args);
+  };
+  world.files[MAP] = JSON.stringify({ s1: "herdr-app-mods" });
+  world.files[`${DIR}/herdr-app-mods/Plan.md`] = "plan\n";
+}
+const copies = () => world.execs.filter(([cmd, args]) => cmd === "sh" && args[2] === "copy").map(([, args]) => args[3]);
+
+for (const [app, want] of [["claude-code", `${DIR}/herdr-app-mods/Plan.md `], ["codex", `${DIR}/herdr-app-mods/Plan.md `], ["cursor", `${DIR}/herdr-app-mods/Plan.md `]]) {
+  test(`Send to agent types the note into the focused ${app} prompt without pressing Enter`, async () => {
+    sendWorld(app);
+    const { c, view } = await openNotes();
+    click(view.render(c), "send-agent", c);
+    await settle(c);
+    assert.deepEqual(copies(), [want, "what I had copied"], "reference pasted, then the clipboard put back");
+    const runs = world.runs.map(([n, a]) => [n, a]);
+    assert.deepEqual(runs.slice(-2), [["pane.focus", { terminal: "t1" }], ["terminal.paste", {}]]);
+    assert.ok(!world.execs.some(([cmd, args]) => cmd === "hc" && args[0] === "send"), "never hc send, which presses Enter");
+  });
+}
+
+test("Send to agent quotes a path with spaces", async () => {
+  sendWorld("claude-code");
+  world.files[`${DIR}/herdr-app-mods/Big idea.md`] = "x\n";
+  const { c, view } = await openNotes();
+  await view.open("herdr-app-mods/Big idea", c);
+  click(view.render(c), "send-agent", c);
+  await settle(c);
+  assert.equal(copies()[0], `"${DIR}/herdr-app-mods/Big idea.md" `);
+});
+
+test("Send to agent with no agent focused and several in the space asks which one", async () => {
+  sendWorld("claude-code", "t9");
+  const { c, view } = await openNotes();
+  click(view.render(c), "send-agent", c);
+  await settle(c);
+  assert.deepEqual(copies(), []);
+  assert.equal(world.notes.length, 1);
 });

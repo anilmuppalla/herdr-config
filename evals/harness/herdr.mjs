@@ -101,6 +101,7 @@ export function cx() {
     stop_propagation() {},
     focus_handle: () => ({ focus() {}, blur() {}, is_focused: () => false }),
     spawn: (fn) => Promise.resolve().then(() => fn(c)).catch((e) => { c.errors.push(e); }),
+    sleep: () => Promise.resolve(),
     timer: { every() {}, after() {} },
     errors: [],
   };
