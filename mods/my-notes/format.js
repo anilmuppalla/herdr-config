@@ -62,17 +62,31 @@ export function link(text, { start, end }) {
 }
 
 // The longest run of backticks in `text`.
-const ticks = (text) => Math.max(0, ...(text.match(/`+/g) ?? []).map((r) => r.length));
+function ticks(text) {
+  let most = 0, n = 0;
+  for (const ch of text) { n = ch === "`" ? n + 1 : 0; if (n > most) most = n; }
+  return most;
+}
 
-/** Inline code with backticks, or a fenced block when the selection spans lines. A selection
- *  that already holds backticks gets a longer fence, so it stays one code span or block. */
+/** Inline code with backticks, or a fenced block when the selection spans lines. A selected
+ *  code span is unwrapped. Backticks in or right next to the selection become part of it,
+ *  with a longer fence, so the result is one code span. */
 export function code(text, range) {
-  const sel = text.slice(range.start, range.end);
-  if (!sel.includes("\n")) {
-    if (!sel.includes("`")) return wrap(text, range, "`");
+  if (range.start === range.end) return wrap(text, range, "`");
+  if (!text.slice(range.start, range.end).includes("\n")) {
+    let start = range.start, end = range.end;
+    while (text[start - 1] === "`") start--;
+    while (text[end] === "`") end++;
+    const sel = text.slice(start, end);
+    const lead = run(sel, 0, 1, "`"), trail = run(sel, sel.length - 1, -1, "`");
+    if (lead && lead === trail && sel.length > 2 * lead) {
+      let inner = sel.slice(lead, -lead);
+      if (inner.length > 2 && inner.startsWith(" ") && inner.endsWith(" ") && inner.trim()) inner = inner.slice(1, -1);
+      return { start, end, insert: inner, select: { start, end: start + inner.length } };
+    }
     const fence = "`".repeat(ticks(sel) + 1), pad = /^`|`$/.test(sel) ? " " : "";
-    const insert = fence + pad + sel + pad + fence, at = range.start + fence.length + pad.length;
-    return { start: range.start, end: range.end, insert, select: { start: at, end: at + sel.length } };
+    const insert = fence + pad + sel + pad + fence, at = start + fence.length + pad.length;
+    return { start, end, insert, select: { start: at, end: at + sel.length } };
   }
   const { from, to } = lines(text, range);
   const body = text.slice(from, to), fence = "`".repeat(Math.max(3, ticks(body) + 1));

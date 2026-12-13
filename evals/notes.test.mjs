@@ -151,11 +151,12 @@ test("review: switching notes during a conflict keeps the unsaved edits and the 
   assert.ok(view.editor.value().endsWith("mine\n"));
 });
 
-/** Holds reads of `path` until the returned function is called. */
-function holdReads(path) {
+/** Holds reads of `path` (only the first `count` of them, if given) until the returned
+ *  function is called. */
+function holdReads(path, count = Infinity) {
   let release;
   const held = new Promise((r) => { release = r; });
-  world.slowRead = (p) => (p === path ? held : null);
+  world.slowRead = (p) => (p === path && count-- > 0 ? held : null);
   return () => { world.slowRead = null; release(); };
 }
 
@@ -232,4 +233,59 @@ test("review: Code keeps backticks in the selection inside one code span", () =>
   assert.equal(format.apply(t, format.code(t, { start: 0, end: t.length })), "``use `x` now``");
   const fenced = "a\n```\nb";
   assert.equal(format.apply(fenced, format.code(fenced, { start: 0, end: fenced.length })), "````\na\n```\nb\n````");
+});
+
+// Codex re-review of the fixes, 2026-12-12.
+test("re-review: switching notes when the save finds an external edit keeps the draft", async () => {
+  const { c, view } = await openNotes();
+  world.files[`${DIR}/Other.md`] = "other\n";
+  world.files[`${DIR}/Ideas.md`] = "theirs\n";
+  type(view, c, "mine\n"); // no autosave yet
+  await view.open("Other", c);
+  assert.equal(view.current, "Ideas");
+  assert.equal(view.conflict, true);
+  assert.ok(view.editor.value().endsWith("mine\n"));
+});
+
+test("re-review: an old Keep mine does not accept a newer conflict", async () => {
+  const { c, view } = await openNotes();
+  world.files[`${DIR}/Ideas.md`] = "theirs\n";
+  type(view, c, "mine\n");
+  await view.save();
+  const release = holdReads(`${DIR}/Ideas.md`, 1);
+  const keep = view.keepMine(c);
+  await view.open("Ideas", c, { discard: true }); // Reload while Keep mine reads
+  world.files[`${DIR}/Ideas.md`] = "theirs again\n";
+  type(view, c, "mine again\n");
+  await view.save(); // a new conflict
+  release();
+  await keep;
+  assert.equal(view.conflict, true);
+  assert.equal(world.files[`${DIR}/Ideas.md`], "theirs again\n");
+});
+
+test("re-review: a note deleted while open is created again by the next save", async () => {
+  const { c, view } = await openNotes();
+  delete world.files[`${DIR}/Ideas.md`];
+  type(view, c, "still here\n");
+  await view.save();
+  assert.equal(view.conflict, false);
+  assert.equal(world.files[`${DIR}/Ideas.md`], "# Ideas\n\nfirst\nstill here\n");
+});
+
+test("re-review: Code on a selected code span removes it", () => {
+  const code = (t) => format.apply(t, format.code(t, { start: 0, end: t.length }));
+  assert.equal(code("`x`"), "x");
+  assert.equal(code("``a `b` c``"), "a `b` c");
+  assert.equal(code("`` `x` ``"), "`x`");
+});
+
+test("re-review: Code next to unselected backticks makes one span with them", () => {
+  const t = "``use `x` now";
+  assert.equal(format.apply(t, format.code(t, { start: 2, end: t.length })), "``` ``use `x` now ```");
+});
+
+test("re-review: Code on a huge selection full of backticks still works", () => {
+  const t = "a`".repeat(150000);
+  assert.doesNotThrow(() => format.code(t, { start: 0, end: t.length }));
 });

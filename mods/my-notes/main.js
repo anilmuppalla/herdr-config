@@ -41,6 +41,7 @@ export default class Notes extends View {
     this.naming = null;    // InputState while naming a new note
     this.conflict = false; // the file changed on disk under unsaved edits
     this.seq = 0;
+    this.conflicts = 0;    // counts conflicts, so Keep mine answers only the one it was shown for
     this.opening = 0;      // the latest open; an older one that finishes late is dropped
     this.saving = Promise.resolve(); // saves run one at a time, each from the last one's result
     if (checking()) return;
@@ -78,7 +79,10 @@ export default class Notes extends View {
     this.picking = false;
     if (this.conflict && !discard) return cx?.notify();
     const token = ++this.opening;
-    if (!discard) await this.save();
+    if (!discard) {
+      await this.save();
+      if (this.conflict) return cx?.notify(); // the save found an external edit: stay
+    }
     const text = await readTextFile(notePath(name)).catch(() => null);
     if (token !== this.opening) return;
     this.editor?.release();
@@ -120,14 +124,19 @@ export default class Notes extends View {
       await writeTextFile(notePath(name), text, base);
       if (this.current === name) this.saved = text;
     } catch {
-      if (this.current === name) this.conflict = true;
+      // Deleted elsewhere: write it again. Changed elsewhere: ask.
+      const disk = await readTextFile(notePath(name)).catch(() => null);
+      const done = disk === text || (disk === null && (await writeTextFile(notePath(name), text, null).then(() => true, () => false)));
+      if (this.current !== name) return;
+      if (done) this.saved = text;
+      else { this.conflict = true; this.conflicts++; }
     }
   }
 
   async keepMine(cx) {
-    const name = this.current;
+    const name = this.current, shown = this.conflicts;
     const disk = await readTextFile(notePath(name)).catch(() => null);
-    if (this.current !== name || !this.conflict) return;
+    if (this.current !== name || !this.conflict || this.conflicts !== shown) return;
     this.saved = disk;
     this.conflict = false;
     await this.save();
