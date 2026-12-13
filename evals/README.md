@@ -29,3 +29,4 @@ Codex and Cursor each write it, so an eval can check that a script treats all th
 | `panel-several-open.test.mjs` | "the side panel can only open one of the panes": several panels open at once, the closed panel stays the icon rail |
 | `panel-icon-bar.test.mjs` | The open side panel's buttons scrolled sideways; icons only, and "the one selected should be obvious" |
 | `test_session_finder.py`, the review section of `three-agents.test.mjs` | Review findings on the shared session finder, the board, reopen and the reply viewer |
+| `threads.test.mjs` | "the side panel is just Active threads and Settled threads", T3Code's card "wrapped the metadata cleanly": the threads sidebar, its Settle, rail and review fixes |
