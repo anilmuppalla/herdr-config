@@ -1,6 +1,6 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
-import { spaces, panes, run, openOverlay, theme, window, shared, setShared, layout, settings, terminals, props, nextCommand, checking, focused, exec } from "herdr";
+import { spaces, panes, run, openOverlay, theme, window, shared, setShared, layout, settings, terminals, props, nextCommand, checking } from "herdr";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -32,20 +32,10 @@ function sessionName(pane, titles) {
 
 // The right sidebar ("panel") holds "panel-head", a copy of this mod with part
 // "panel-head" that draws the panel buttons, above the "panel-body" stack. Closed, the
-// body hides and the sidebar folds to a card about the shown space: its machine, Open in
-// Cursor, its branch, PRs and uncommitted changes, and a row per panel. Open or closed,
+// body hides and the sidebar folds to a rail of the same buttons as icons. Open or closed,
 // and which panel shows, is the same in every space. The open width is shared state: the
 // tab bar and panel-head copies each have their own localStorage.
-const CLOSED_PX = 300;
-const CURSOR = "/Applications/Cursor.app/Contents/Resources/app/bin/cursor";
-
-// The folder and branch the card describes, as the status bar picks them: the focused
-// pane's in this space, else the space's own.
-function cardTarget() {
-  const space = spaces().find(s => s.active), f = focused();
-  const pane = f && space && f.space === space.id ? panes().find(p => p.pane === f.pane) : null;
-  return { space, dir: pane?.cwd || space?.folder || null, branch: pane?.branch ?? space?.branch ?? null };
-}
+const RAIL_PX = 44;
 
 function panelItems() {
   const enabled = shared("workspace.panels") ?? ["files", "changes"];
@@ -71,9 +61,9 @@ function closePanel() {
   const root = layout();
   if (find(root, "panel-body")?.hidden) return;
   const px = find(root, "panel")?.size?.px;
-  if (px) setShared("panel.width", px);
+  if (px > RAIL_PX * 2) setShared("panel.width", px);
   run("layout.hide", { id: "panel-body" });
-  run("layout.resize", { id: "panel", px: CLOSED_PX });
+  run("layout.resize", { id: "panel", px: RAIL_PX });
   run("layout.resize", { id: "panel-head", weight: 1 });
 }
 
@@ -82,14 +72,6 @@ export default class Tabs extends View {
     this.pressed = null;
     this.scroll = ScrollHandle.new();
     this.headScroll = ScrollHandle.new();
-    this.diff = null; // { dir, files, add, del } for the card's Changes row
-    if (!checking() && props()?.part === "panel-head") {
-      // A panel closed to the old 44px rail widens to the card.
-      const root = layout();
-      if (find(root, "panel-body")?.hidden && (find(root, "panel")?.size?.px ?? 0) < CLOSED_PX) run("layout.resize", { id: "panel", px: CLOSED_PX });
-      cx.timer.every(4000, (cx) => this.refreshDiff(cx));
-      this.refreshDiff(cx);
-    }
     // my-tabs.new-tab (cmd-t): a terminal tab in the space's own folder. Plain tab.new starts
     // where the focused pane is, which may be an agent's worktree. Only the tab bar copy listens.
     if (checking() || props()?.part) return;
@@ -105,98 +87,38 @@ export default class Tabs extends View {
     });
   }
 
-  // The card folder's uncommitted files (untracked too) and lines added and removed since
-  // HEAD, while the card shows.
-  refreshDiff(cx) {
-    if (!find(layout(), "panel-body")?.hidden || window()?.visible === false) return;
-    const { space, dir } = cardTarget();
-    if (!dir || this.diffPending) return;
-    this.diffPending = true;
-    const on = space.machine, key = `${on ?? ""}:${dir}`;
-    cx.spawn(async (cx) => {
-      const status = await exec("git", ["status", "--porcelain"], { cwd: dir, on }).catch(() => null);
-      const stat = status?.code === 0 ? await exec("git", ["diff", "HEAD", "--shortstat"], { cwd: dir, on }).catch(() => null) : null;
-      this.diffPending = false;
-      const n = (re) => Number(stat?.stdout.match(re)?.[1] ?? 0);
-      this.diff = status?.code === 0
-        ? { key, files: status.stdout.split("\n").filter(Boolean).length, add: n(/(\d+) insertions?/), del: n(/(\d+) deletions?/) }
-        : { key, none: true };
-      cx.notify();
-    });
-  }
-
-  // The closed panel: a card like a project's quick menu. Every row opens what it names.
-  renderCard(cx) {
-    const t = theme(), list = panelItems();
-    const { space, dir, branch } = cardTarget();
-    const key = `${space?.machine ?? ""}:${dir}`;
-    if (dir && this.diff?.key !== key) this.refreshDiff(cx);
-    const diff = this.diff?.key === key && !this.diff.none ? this.diff : null;
-    const stop = (_e, cx) => cx.stop_propagation();
-    const icon = (path, tint = true) => (tint ? svg(path).text_color(t.muted) : image(path)).size(16).flex_none();
-    const row = (id, lead, label, action, trail) => h_flex().id(id).h(34).px(10).gap(10).items_center().rounded(8)
-      .text_size(13).text_color(t.foreground).hover(s => s.bg(t.hover))
-      .on_mouse_down("left", stop).on_click(action)
-      .child(lead).child(label).child(div().flex_1()).when(Boolean(trail), el => el.child(trail));
-    const chevron = () => svg("mods/my-workspace-chrome/chevron-down.svg").size(14).flex_none().text_color(t.dim);
-    const has = (id) => list.some(p => p.id === id);
-    const section = (rows) => v_flex().p(6).gap(1).children(rows.filter(Boolean));
-    const machine = space?.machine;
-    const top = section([
-      row("card-machine", icon(machine ? "mods/my-workspace-chrome/server.svg" : "mods/my-workspace-chrome/monitor.svg"), div().truncate().child(machine ?? "This computer"),
-        () => openPanel(has("files") ? "files" : list[0]?.id),
-        has("files") && div().id("card-files").size(24).flex().items_center().justify_center().rounded(6).hover(s => s.bg(t.selected))
-          .tooltip("Files").on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); openPanel("files"); })
-          .child(svg("mods/my-workspace-chrome/folder.svg").size(16).text_color(t.muted))),
-      !machine && dir && row("card-cursor", icon("icons/cursor.svg"), "Open in Cursor",
-        () => exec("sh", ["-c", 'top=$(git -C "$1" rev-parse --show-toplevel 2>/dev/null); exec "$2" "${top:-$1}"', "open-cursor", dir, CURSOR]).catch(() => {})),
-    ]);
-    const git = section([
-      branch && row("card-branch", icon("mods/my-workspace-chrome/git-branch.svg"), div().truncate().child(branch),
-        () => openOverlay({ mod: "worktree", kind: "dialog", width: 460, props: { space: space.id, folder: dir, action: "open" } }), chevron()),
-      row("card-prs", icon("mods/my-prs/prs.svg"), "Pull requests", () => openPanel("prs")),
-      has("changes") && row("card-changes", icon("mods/my-changes/changes.svg"),
-        h_flex().gap(8).items_center().min_w(0).child("Changes").when(Boolean(diff?.files), el => el.child(div().text_color(t.muted).child("Uncommitted"))),
-        () => openPanel("changes"),
-        diff && h_flex().gap(6).text_color(t.muted).child(`+${diff.add}`).child(`−${diff.del}`)),
-    ]);
-    const more = section([
-      row("card-sources", icon("mods/my-sources/link.svg"), "Sources", () => openPanel("sources")),
-      row("card-schedules", icon("mods/my-schedules/clock.svg"), "Schedules", () => openPanel("schedules")),
-      row("card-notes", icon("mods/my-notes/notes.svg"), "Notes", () => openPanel("notes")),
-    ]);
-    const card = v_flex().flex_none().rounded(14).border(1).border_color(t.border).bg(t.background)
-      .child(top).child(div().h(1).bg(t.border)).child(git).child(div().h(1).bg(t.border)).child(more);
-    return v_flex().id("panel-card").size_full().bg(t.chrome).overflow_y_scrollbar().child(card);
-  }
-
-  // The panel buttons at the top of the right sidebar, when it is open.
-  renderHead(cx) {
+  // The panel buttons at the top of the right sidebar: a row with labels when it is open,
+  // a column of icons when it is folded to a rail.
+  renderHead() {
     const t = theme(), body = find(layout(), "panel-body");
     const open = Boolean(body && !body.hidden);
-    if (!open) return this.renderCard(cx);
     const item = ({ id, label, icon }) => {
-      const on = body.active === id;
-      return h_flex().id(`panel-${id}`).h(26).px(8).gap(5).flex_none().items_center().justify_center().rounded(6)
+      const on = open && body.active === id;
+      return h_flex().id(`panel-${id}`).h(26).gap(5).flex_none().items_center().justify_center().rounded(6)
+        .when(open, el => el.px(8)).when(!open, el => el.w(28))
         .text_size(12).bg(on ? t.selected : t.chrome).text_color(on ? t.foreground : t.muted)
         .hover(s => s.bg(t.hover)).tooltip(label)
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .on_click(() => on ? closePanel() : openPanel(id))
-        .child(svg(icon).size(14)).child(label);
+        .child(svg(icon).size(14)).when(open, el => el.child(label));
     };
     const list = panelItems();
-    // Like the left sidebar's button: folds the panel to its card.
+    // Like the left sidebar's button: folds the panel to its rail, or opens the last panel shown.
+    const last = list.some(p => p.id === body?.active) ? body.active : list[0]?.id;
     const toggle = div().id("panel-toggle").size(26).flex_none().flex().items_center().justify_center().rounded(6)
-      .text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)).tooltip("Close panel")
+      .text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)).tooltip(open ? "Close panel" : "Open panel")
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-      .on_click(() => closePanel())
+      .on_click(() => open ? closePanel() : openPanel(last))
       .child(svg("mods/my-tabs/panel.svg").size(15));
     const items = [toggle, ...list.map(item)];
     // A narrow panel scrolls its buttons; the shown one is kept in view on resize.
-    const active = list.findIndex(p => p.id === body.active);
-    return h_flex().id("panel-head-scroll").size_full().min_w(0).gap(3).items_center().bg(t.chrome)
-      .overflow_x_scrollbar().track_scroll(this.headScroll).children(items)
-      .on_size_change((_size, cx) => { if (active >= 0) { this.headScroll.scroll_to_item(active); cx.notify(); } });
+    const active = open ? list.findIndex(p => p.id === body.active) : -1;
+    return open
+      ? h_flex().id("panel-head-scroll").size_full().min_w(0).gap(3).items_center().bg(t.chrome)
+        .overflow_x_scrollbar().track_scroll(this.headScroll).children(items)
+        .on_size_change((_size, cx) => { if (active >= 0) { this.headScroll.scroll_to_item(active); cx.notify(); } })
+      : v_flex().id("panel-rail-scroll").size_full().min_h(0).gap(4).items_center().bg(t.chrome)
+        .overflow_y_scrollbar().children(items);
   }
 
   // Herdr selects the tab to the right when the selected tab closes: select the one that
@@ -210,8 +132,8 @@ export default class Tabs extends View {
     if (left && left !== this.lastTabs.selected) run("tab.select", { id: left });
   }
 
-  render(cx) {
-    if (props()?.part === "panel-head") return this.renderHead(cx);
+  render() {
+    if (props()?.part === "panel-head") return this.renderHead();
     const t = theme();
     const space = spaces().find(p => p.active);
     // Settled tabs are put away: a pinned space's Home while other tabs are open.
