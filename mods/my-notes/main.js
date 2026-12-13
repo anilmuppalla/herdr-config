@@ -84,7 +84,9 @@ export default class Notes extends View {
       if (this.conflict) return cx?.notify(); // the save found an external edit: stay
     }
     const text = await readTextFile(notePath(name)).catch(() => null);
-    if (token !== this.opening) return;
+    // Save what was typed while the next note loaded before letting go of this one.
+    while (!discard && !this.conflict && this.editor && this.editor.value() !== (this.saved ?? "")) await this.save();
+    if (token !== this.opening || (this.conflict && !discard)) return cx?.notify();
     this.editor?.release();
     this.current = name;
     this.saved = text; // null: the file is absent, and the first save creates it

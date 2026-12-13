@@ -289,3 +289,34 @@ test("re-review: Code on a huge selection full of backticks still works", () => 
   const t = "a`".repeat(150000);
   assert.doesNotThrow(() => format.code(t, { start: 0, end: t.length }));
 });
+
+// Codex third pass, 2026-12-12.
+test("third pass: typing while the next note loads is saved, and a conflict stops the switch", async () => {
+  const { c, view } = await openNotes();
+  world.files[`${DIR}/B.md`] = "b\n";
+  let release = holdReads(`${DIR}/B.md`);
+  let opening = view.open("B", c);
+  await settle(c);
+  type(view, c, "typed while loading\n");
+  release();
+  await opening;
+  assert.equal(world.files[`${DIR}/Ideas.md`], "# Ideas\n\nfirst\ntyped while loading\n");
+  assert.equal(view.current, "B");
+
+  await view.open("Ideas", c);
+  release = holdReads(`${DIR}/B.md`);
+  opening = view.open("B", c);
+  await settle(c);
+  world.files[`${DIR}/Ideas.md`] = "theirs\n";
+  type(view, c, "draft\n");
+  release();
+  await opening;
+  assert.equal(view.current, "Ideas");
+  assert.equal(view.conflict, true);
+  assert.ok(view.editor.value().endsWith("draft\n"));
+});
+
+test("third pass: Code on two separate code spans wraps them instead of breaking both", () => {
+  const t = "`a` and `b`";
+  assert.equal(format.apply(t, format.code(t, { start: 0, end: t.length })), "`` `a` and `b` ``");
+});

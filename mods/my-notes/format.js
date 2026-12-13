@@ -79,8 +79,11 @@ export function code(text, range) {
     while (text[end] === "`") end++;
     const sel = text.slice(start, end);
     const lead = run(sel, 0, 1, "`"), trail = run(sel, sel.length - 1, -1, "`");
-    if (lead && lead === trail && sel.length > 2 * lead) {
-      let inner = sel.slice(lead, -lead);
+    const inner0 = sel.slice(lead, -lead);
+    // One span only when no run inside could close it early, as in `a` and `b`.
+    const oneSpan = lead && lead === trail && sel.length > 2 * lead && !(inner0.match(/`+/g) ?? []).some((r) => r.length === lead);
+    if (oneSpan) {
+      let inner = inner0;
       if (inner.length > 2 && inner.startsWith(" ") && inner.endsWith(" ") && inner.trim()) inner = inner.slice(1, -1);
       return { start, end, insert: inner, select: { start, end: start + inner.length } };
     }
