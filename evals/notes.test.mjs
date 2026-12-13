@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { reset, world, cx, settle } from "herdr";
 import { byId, click, text } from "gpui-kit";
-import Notes, { cleanName } from "../mods/my-notes/main.js";
+import Notes from "../mods/my-notes/main.js";
 import Tabs from "../mods/my-tabs/main.js";
 
 const DIR = "/home/test/notes";
@@ -84,16 +84,6 @@ test("browser: follows the active space", async () => {
   assert.ok(words.indexOf("Plan") > words.indexOf("Other notes"));
 });
 
-test("browser: a space with no notes says so and offers New note", async () => {
-  world.spaces.push({ id: "s3", name: "empty", active: false, folder: "/z", machine: null, tabs: [] });
-  activate("s3");
-  const { c, view } = await notes();
-  const ui = view.render(c);
-  assert.match(text(ui), /No notes for empty yet/);
-  click(ui, "first-note", c);
-  assert.ok(view.naming);
-});
-
 test("browser: clicking a note opens it in Obsidian", async () => {
   const { c, view } = await notes();
   click(view.render(c), "note-herdr-app-mods/Plan", c);
@@ -111,23 +101,43 @@ test("browser: notes made or removed in Obsidian show up without a reload", asyn
   assert.ok(byId(view.render(c), "note-herdr-app-mods/From Obsidian"));
 });
 
-test("new note: made in the space's folder with its name as a heading, then opened in Obsidian", async () => {
+// Feedback 2026-12-12: "When I click the add button let it use the default new markdown view
+// that obsidian uses, so that I can skip write the name of the file here". Passing: + asks for
+// nothing; it makes sure the space has a folder and opens Obsidian's new note in it
+// (Obsidian names it Untitled, Untitled 1, ...).
+const newNoteLinks = () => world.execs.filter(([cmd, args]) => cmd === "open" && args[0].startsWith("obsidian://new")).map(([, args]) => args[0]);
+
+test("new note: + opens Obsidian's new note in the space's folder without asking for a name", async () => {
   const { c, view } = await notes();
-  await view.create("Plan / Q1", c);
-  assert.equal(world.files[`${DIR}/herdr-app-mods/Plan - Q1.md`], "# Plan - Q1\n\n");
-  assert.deepEqual(obsidianOpens(), [`obsidian://open?path=${DIR}/herdr-app-mods/Plan - Q1.md`]);
-  assert.equal(cleanName("../secret.md"), "-secret", "no paths outside ~/notes");
+  click(view.render(c), "new-note", c);
+  await settle(c);
+  assert.deepEqual(newNoteLinks(), [`obsidian://new?vault=notes&file=${encodeURIComponent("herdr-app-mods/Untitled")}`]);
+  assert.ok(!byId(view.render(c), "cancel-name"), "no name field");
+});
+
+test("new note: a space with no notes says so, and New note does the same as +", async () => {
+  world.spaces.push({ id: "s3", name: "empty", active: false, folder: "/z", machine: null, tabs: [] });
+  activate("s3");
+  const { c, view } = await notes();
+  const ui = view.render(c);
+  assert.match(text(ui), /No notes for empty yet/);
+  click(ui, "first-note", c);
+  await settle(c);
+  assert.deepEqual(newNoteLinks(), [`obsidian://new?vault=notes&file=${encodeURIComponent("empty/Untitled")}`]);
+  assert.ok(world.execs.some(([cmd, args]) => cmd === "mkdir" && args.at(-1) === `${DIR}/empty`), "its folder exists first");
 });
 
 test("new note: a space without a folder gets one, linked by its id; a rename keeps it", async () => {
   world.files[MAP] = JSON.stringify({ s2: "general-code" });
   const { c, view } = await notes();
-  await view.create("Idea", c);
-  assert.equal(world.files[`${DIR}/herdr-app-mods/Idea.md`], "# Idea\n\n");
+  click(view.render(c), "new-note", c);
+  await settle(c);
   assert.deepEqual(JSON.parse(world.files[MAP]), { s2: "general-code", s1: "herdr-app-mods" });
+  world.files[`${DIR}/herdr-app-mods/Untitled.md`] = "";
+  await view.list();
   world.spaces[0].name = "renamed";
-  assert.ok(byId(view.render(c), "note-herdr-app-mods/Idea"));
-  assert.ok(text(view.render(c)).indexOf("Idea") < text(view.render(c)).indexOf("Other notes"));
+  const words = text(view.render(c));
+  assert.ok(words.indexOf("Untitled") < words.indexOf("Other notes"));
 });
 
 test("new note: folder names macOS treats as one (Project/project, CAFÉ/Café) stay apart", async () => {
@@ -136,14 +146,15 @@ test("new note: folder names macOS treats as one (Project/project, CAFÉ/Café) 
   world.files[MAP] = JSON.stringify({ s1: "Project" });
   activate("s2");
   const { c, view } = await notes();
-  await view.create("Plan", c);
-  assert.ok(world.files[`${DIR}/project 2/Plan.md`]);
-  world.spaces.push({ id: "s3", name: "Café", active: false, folder: "/z", machine: null, tabs: [] });
+  click(view.render(c), "new-note", c);
+  await settle(c);
+  world.spaces.push({ id: "s3", name: "Cafe\u0301", active: false, folder: "/z", machine: null, tabs: [] });
   world.files[MAP] = JSON.stringify({ s1: "CAFÉ" });
   activate("s3");
   await view.loadMap();
-  await view.create("Plan", c);
-  assert.ok(world.files[`${DIR}/Café 2/Plan.md`]);
+  click(view.render(c), "new-note", c);
+  await settle(c);
+  assert.deepEqual(newNoteLinks().map((l) => decodeURIComponent(l.split("file=")[1])), ["project 2/Untitled", "Cafe\u0301 2/Untitled"]);
 });
 
 // A fake macOS clipboard behind clipboard.js: save copies it aside, set replaces it, and
@@ -229,14 +240,6 @@ test("review: notes in subfolders made in Obsidian are listed under their space"
   assert.ok(byId(ui, "note-herdr-app-mods/Meetings/Dec 12"));
   assert.ok(text(ui).indexOf("Dec 12") < text(ui).indexOf("Other notes"));
   assert.ok(!byId(ui, "note-.obsidian/templates/T"), "Obsidian's own folder stays out");
-});
-
-test("review: a new note whose name differs only in case opens the existing note", async () => {
-  const { c, view } = await notes();
-  await view.create("plan", c);
-  assert.ok(!world.files[`${DIR}/herdr-app-mods/plan.md`]);
-  assert.equal(view.notes.filter((n) => n.toLowerCase() === "herdr-app-mods/plan").length, 1);
-  assert.deepEqual(obsidianOpens(), [`obsidian://open?path=${DIR}/herdr-app-mods/Plan.md`]);
 });
 
 test("review: the list keeps following Obsidian after a folder watch fails", async () => {

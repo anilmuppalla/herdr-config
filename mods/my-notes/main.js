@@ -1,11 +1,11 @@
 // Notes in the right side panel: a browser for ~/notes, an Obsidian vault. You write in
 // Obsidian; this lists the notes. Each space has its own folder, ~/notes/<space name>, linked
 // by the space's id in ~/notes/.spaces.json so a rename keeps it. The list shows the active
-// space's notes, then every other note. Click a note to open it in Obsidian; + makes a note in
-// the space's folder and opens it there; ➤ types the note's path into the focused agent's
+// space's notes, then every other note. Click a note to open it in Obsidian; + opens Obsidian's
+// new note (Untitled, Untitled 1, ...) in the space's folder, named there; ➤ types the note's path into the focused agent's
 // prompt without pressing Enter, the same for Claude Code, Codex and Cursor.
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input } from "gpui-base";
+import { v_flex, h_flex } from "gpui-base";
 import { exec, home, appHome, theme, readTextFile, writeTextFile, watchFolder, checking, spaces, agents, focused, run, notify } from "herdr";
 
 const ICON = (name) => `mods/my-notes/${name}.svg`;
@@ -17,8 +17,8 @@ const activeSpace = () => spaces().find((s) => s.active) ?? null;
 /** A note is named by its path under ~/notes without ".md": "Hello" or "<space folder>/Plan". */
 const baseName = (note) => note.split("/").pop();
 
-/** A file name from what the person typed: no slashes or leading dots, no ".md". */
-export const cleanName = (raw) =>
+/** A folder name from a space name: no slashes or leading dots. */
+const cleanName = (raw) =>
   String(raw ?? "").replace(/\.md$/i, "").replace(/[/\\:]/g, "-").replace(/^\.+/, "").trim();
 
 /** What Send to agent types: the note's path, which Claude Code, Codex and Cursor all read. */
@@ -34,7 +34,6 @@ export default class Notes extends View {
     this.notes = [];       // every note, most recently changed first
     this.map = {};         // space id -> its folder in ~/notes
     this.mapText = null;   // .spaces.json as last read or written
-    this.naming = null;    // InputState while naming a new note
     this.sending = Promise.resolve(); // sends run one at a time, so each puts back the real clipboard
     if (checking()) return;
     cx.spawn(async (cx) => {
@@ -56,7 +55,6 @@ export default class Notes extends View {
 
   close() {
     this.watch?.cancel();
-    this.naming?.release();
   }
 
   async refresh() {
@@ -106,31 +104,14 @@ export default class Notes extends View {
     return folder ? this.notes.filter((n) => n.startsWith(`${folder}/`)) : [];
   }
 
-  async create(raw, cx) {
-    const name = cleanName(raw);
-    this.naming?.release();
-    this.naming = null;
-    if (!name) return cx.notify();
+  /** Obsidian's new note in the space's folder: it picks the name (Untitled, Untitled 1, ...)
+   *  and the person renames it there. The list follows through the folder watch. */
+  async newNote() {
     const folder = await this.folderFor(activeSpace(), true);
-    // macOS file names ignore case, so "plan" is the existing "Plan".
-    const wanted = folder ? `${folder}/${name}` : name, same = (n) => n.normalize("NFD").toLowerCase() === wanted.normalize("NFD").toLowerCase();
-    let note = this.notes.find(same);
-    if (!note) {
-      await exec("mkdir", ["-p", folder ? `${notesDir()}/${folder}` : notesDir()]).catch(() => {});
-      await writeTextFile(notePath(wanted), `# ${name}\n\n`, null).catch(() => {});
-      await this.list();
-      note = this.notes.find(same) ?? wanted;
-    }
-    cx.notify();
-    await openInObsidian(note);
-  }
-
-  startNaming(cx) {
-    if (this.naming) return;
-    this.naming = InputState.new({ placeholder: "Note name, then Enter" });
-    this.naming.on("submit", (_e, cx) => cx.spawn((cx) => this.create(this.naming?.value(), cx)));
-    this.naming.focus();
-    cx.notify();
+    await exec("mkdir", ["-p", folder ? `${notesDir()}/${folder}` : notesDir()]).catch(() => {});
+    const vault = encodeURIComponent(notesDir().split("/").pop());
+    const file = encodeURIComponent(folder ? `${folder}/Untitled` : "Untitled");
+    await exec("open", [`obsidian://new?vault=${vault}&file=${file}`]).catch(() => {});
   }
 
   /** The agent to send to: the focused one, else the space's only agent. */
@@ -187,19 +168,15 @@ export default class Notes extends View {
       .child(h_flex().h(32).flex_none().gap(4).items_center()
         .child(div().flex_1().min_w(0).px(8).truncate().text_size(13).font_semibold().child(space?.name ?? "Notes"))
         .child(div().id("new-note").size(26).flex_none().flex().items_center().justify_center().rounded(6).cursor_pointer()
-          .hover((s) => s.bg(t.hover)).tooltip("New note").on_click((_e, cx) => this.startNaming(cx))
+          .hover((s) => s.bg(t.hover)).tooltip("New note").on_click((_e, cx) => cx.spawn(() => this.newNote()))
           .child(svg(ICON("plus")).size(14).text_color(t.muted))))
-      .when(Boolean(this.naming), (el) => el.child(h_flex().gap(6).items_center()
-        .child(div().flex_1().child(Input.new(this.naming)))
-        .child(div().id("cancel-name").px(6).text_size(12).text_color(t.muted).cursor_pointer()
-          .on_click((_e, cx) => { this.naming?.release(); this.naming = null; cx.notify(); }).child("Cancel"))))
       .child(v_flex().id("note-list").flex_1().min_h(0).gap(1).overflow_y_scrollbar()
         .children(mine.map((note) => this.row(note, false, t)))
         .when(!mine.length, (el) => el.child(v_flex().items_center().gap(8).py(24)
           .child(div().text_size(13).text_color(t.muted).child(space ? `No notes for ${space.name} yet.` : "No notes yet."))
           .child(div().id("first-note").px(10).h(28).flex().items_center().rounded(6).bg(t.solid)
             .text_color(t.solid_foreground).text_size(13).cursor_pointer()
-            .on_click((_e, cx) => this.startNaming(cx)).child("New note"))))
+            .on_click((_e, cx) => cx.spawn(() => this.newNote())).child("New note"))))
         .when(others.length > 0, (el) => el.child(heading("Other notes")).children(others.map((note) => this.row(note, true, t)))));
   }
 }
