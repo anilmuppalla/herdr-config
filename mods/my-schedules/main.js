@@ -21,10 +21,11 @@ function find(node, id) {
   for (const child of node?.children ?? []) { const found = find(child, id); if (found) return found; }
   return null;
 }
-function onScreen() {
+// On screen while the side panel is open and this panel's block is shown in it.
+export function onScreen() {
   if (window()?.visible === false) return false;
-  const body = find(layout(), "panel-body");
-  return !body || (!body.hidden && body.active === "schedules");
+  const root = layout(), body = find(root, "panel-body");
+  return !body || (!body.hidden && !find(root, "schedules")?.hidden);
 }
 
 function ago(ms) {

@@ -141,52 +141,61 @@
         },
         {
           "id": "panel-body",
-          "type": "stack",
+          "type": "column",
           "children": [
             {
               "id": "files",
               "type": "block",
               "content": {
                 "mod": "my-files"
-              }
+              },
+              "hidden": false
             },
             {
               "id": "changes",
               "type": "block",
               "content": {
                 "mod": "my-changes"
-              }
+              },
+              "hidden": true
             },
             {
               "id": "prs",
               "type": "block",
               "content": {
                 "mod": "my-prs"
-              }
+              },
+              "hidden": true
             },
             {
               "id": "sources",
               "type": "block",
               "content": {
                 "mod": "my-sources"
-              }
+              },
+              "hidden": true
             },
             {
               "id": "schedules",
               "type": "block",
               "content": {
                 "mod": "my-schedules"
-              }
+              },
+              "hidden": true
             },
             {
               "id": "notes",
               "type": "block",
               "content": {
                 "mod": "my-notes"
-              }
+              },
+              "hidden": true
             }
           ],
-          "active": "files"
+          "divider": {
+            "width": 1,
+            "color": "border"
+          }
         }
       ],
       "size": {

@@ -41,7 +41,7 @@ function type(view, c, text) {
   view.editor.emit("change", c);
 }
 
-test("Notes is a button in the side panel and a block in its stack", () => {
+test("Notes is a button in the side panel and a block in its column", () => {
   const layout = JSON.parse(readFileSync(new URL("../layouts/my-layout.json", import.meta.url)));
   const find = (n, id) => n?.id === id ? n : (n?.children ?? []).map((k) => find(k, id)).find(Boolean);
   assert.equal(find(layout, "panel-body").children.find((k) => k.id === "notes")?.content?.mod, "my-notes");
@@ -50,7 +50,7 @@ test("Notes is a button in the side panel and a block in its stack", () => {
   const c = cx(), tabs = new Tabs();
   tabs.init({ part: "panel-head" }, c);
   click(tabs.render(c), "panel-notes", c);
-  assert.deepEqual(world.runs.find(([n]) => n === "layout.select")?.[1], { stack: "panel-body", child: "notes" });
+  assert.ok(world.runs.some(([n, a]) => n === "layout.show" && a.id === "notes"));
 });
 
 test("opens the latest note from ~/notes in a Markdown editor", async () => {
@@ -326,11 +326,11 @@ test("third pass: Code on two separate code spans wraps them instead of breaking
 test("the closed panel's rail has a Notes button that opens Notes", async () => {
   world.props = { part: "panel-head" };
   world.layout = { id: "root", type: "row", children: [{ id: "panel", type: "column", size: { px: 44 }, children: [
-    { id: "panel-head", type: "block" }, { id: "panel-body", type: "stack", hidden: true, active: "files", children: [] }] }] };
+    { id: "panel-head", type: "block" }, { id: "panel-body", type: "column", hidden: true, children: [{ id: "notes", type: "block", hidden: true }] }] }] };
   world.spaces = [{ id: "s1", active: true, folder: "/x", machine: null, tabs: [] }];
   const c = cx(), tabs = new Tabs();
   tabs.init({ part: "panel-head" }, c);
   await settle(c);
   click(tabs.render(c), "panel-notes", c);
-  assert.ok(world.runs.some(([n, a]) => n === "layout.select" && a.child === "notes"));
+  assert.ok(world.runs.some(([n, a]) => n === "layout.show" && a.id === "notes"));
 });

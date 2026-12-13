@@ -31,9 +31,10 @@ function sessionName(pane, titles) {
 }
 
 // The right sidebar ("panel") holds "panel-head", a copy of this mod with part
-// "panel-head" that draws the panel buttons, above the "panel-body" stack. Closed, the
+// "panel-head" that draws the panel buttons, above the "panel-body" column. Each button
+// shows or hides its own block, so several panels can be open at once, stacked. Closed, the
 // body hides and the sidebar folds to a rail of the same buttons as icons. Open or closed,
-// and which panel shows, is the same in every space. The open width is shared state: the
+// and which panels show, is the same in every space. The open width is shared state: the
 // tab bar and panel-head copies each have their own localStorage.
 const RAIL_PX = 44;
 
@@ -49,9 +50,15 @@ function panelItems() {
   ].filter(Boolean);
 }
 
+const shown = (root, id) => Boolean(find(root, id) && !find(root, id).hidden);
+
+// Open, a panel's button adds its block. Closed, a rail icon opens the panel with only that
+// block, and the toggle (no child) brings back the blocks shown before.
 function openPanel(child) {
-  run("layout.select", { stack: "panel-body", child });
-  if (!find(layout(), "panel-body")?.hidden) return;
+  const root = layout(), body = find(root, "panel-body");
+  if (child && body?.hidden) for (const k of body.children ?? []) if (k.id !== child && !k.hidden) run("layout.hide", { id: k.id });
+  if (child && !shown(root, child)) run("layout.show", { id: child });
+  if (!body?.hidden) return;
   run("layout.show", { id: "panel-body" });
   run("layout.resize", { id: "panel", px: Number(shared("panel.width")) || 368 });
   run("layout.resize", { id: "panel-head", px: 30 });
@@ -92,27 +99,30 @@ export default class Tabs extends View {
   renderHead() {
     const t = theme(), body = find(layout(), "panel-body");
     const open = Boolean(body && !body.hidden);
+    const root = layout(), list = panelItems();
     const item = ({ id, label, icon }) => {
-      const on = open && body.active === id;
+      const on = open && shown(root, id);
+      // Hiding the last shown panel folds the panel; it comes back with that panel.
+      const hide = () => list.some(p => p.id !== id && shown(root, p.id)) ? run("layout.hide", { id }) : closePanel();
       return h_flex().id(`panel-${id}`).h(26).gap(5).flex_none().items_center().justify_center().rounded(6)
         .when(open, el => el.px(8)).when(!open, el => el.w(28))
         .text_size(12).bg(on ? t.selected : t.chrome).text_color(on ? t.foreground : t.muted)
         .hover(s => s.bg(t.hover)).tooltip(label)
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-        .on_click(() => on ? closePanel() : openPanel(id))
+        .on_click(() => on ? hide() : openPanel(id))
         .child(svg(icon).size(14)).when(open, el => el.child(label));
     };
-    const list = panelItems();
-    // Like the left sidebar's button: folds the panel to its rail, or opens the last panel shown.
-    const last = list.some(p => p.id === body?.active) ? body.active : list[0]?.id;
+    // Like the left sidebar's button: folds the panel to its rail, or opens it with the panels
+    // shown before (the first one if none of them has a button).
+    const last = list.some(p => shown(root, p.id)) ? null : list[0]?.id;
     const toggle = div().id("panel-toggle").size(26).flex_none().flex().items_center().justify_center().rounded(6)
       .text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)).tooltip(open ? "Close panel" : "Open panel")
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .on_click(() => open ? closePanel() : openPanel(last))
       .child(svg("mods/my-tabs/panel.svg").size(15));
     const items = [toggle, ...list.map(item)];
-    // A narrow panel scrolls its buttons; the shown one is kept in view on resize.
-    const active = open ? list.findIndex(p => p.id === body.active) : -1;
+    // A narrow panel scrolls its buttons; the first shown one is kept in view on resize.
+    const active = open ? list.findIndex(p => shown(root, p.id)) : -1;
     return open
       ? h_flex().id("panel-head-scroll").size_full().min_w(0).gap(3).items_center().bg(t.chrome)
         .overflow_x_scrollbar().track_scroll(this.headScroll).children(items)
