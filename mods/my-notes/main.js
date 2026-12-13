@@ -312,6 +312,12 @@ export default class Notes extends View {
       .child(svg(ICON(icon)).size(14).text_color(active ? t.foreground : t.muted));
   }
 
+  noteButton(id, icon, label, act, t) {
+    if (this.current) return this.iconButton(id, icon, (_e, cx) => cx.spawn((cx) => act(cx)), t).tooltip(label);
+    return div().id(id).size(26).flex_none().flex().items_center().justify_center().tooltip(`${label} (open a note first)`)
+      .on_click(() => {}).child(svg(ICON(icon)).size(14).text_color(t.dim).opacity(0.5));
+  }
+
   header(t) {
     const segment = (id, label, on) => div().id(id).px(8).h(22).flex().items_center().rounded(5).cursor_pointer()
       .text_size(12).text_color(on ? t.foreground : t.muted).when(on, (el) => el.bg(t.selected))
@@ -325,9 +331,9 @@ export default class Notes extends View {
           .child(this.current ? baseName(this.current) : "No notes yet"))
         .child(svg(ICON("chevron-down")).size(12).flex_none().text_color(t.dim)))
       .child(this.iconButton("new-note", "plus", (_e, cx) => this.startNaming(cx), t))
-      .when(Boolean(this.current), (el) => el
-        .child(this.iconButton("send-agent", "send", (_e, cx) => cx.spawn((cx) => this.sendToAgent(cx)), t).tooltip("Send to agent"))
-        .child(this.iconButton("open-obsidian", "external", (_e, cx) => cx.spawn(() => this.openInObsidian()), t).tooltip("Open in Obsidian")))
+      // Always shown so they're easy to find; dimmed, and doing nothing, until a note is open.
+      .child(this.noteButton("send-agent", "send", "Send to agent", (cx) => this.sendToAgent(cx), t))
+      .child(this.noteButton("open-obsidian", "external", "Open in Obsidian", () => this.openInObsidian(), t))
       .child(h_flex().p(2).gap(2).rounded(7).bg(t.surface)
         .child(segment("mode-edit", "Edit", this.mode === "edit"))
         .child(segment("mode-split", "Split", this.mode === "split"))

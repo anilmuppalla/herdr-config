@@ -646,3 +646,19 @@ test("check: folder names that macOS treats as the same (CAFÉ, Café) get separ
   await view.create("Plan", c);
   assert.ok(world.files[`${DIR}/Café 2/Plan.md`]);
 });
+
+// Feedback 2026-12-12: "where I cannot see it". In a space with no notes, Send to agent and
+// Open in Obsidian were hidden, so Anil couldn't find them. Passing: both always show, and
+// do nothing until a note is open.
+test("Send to agent and Open in Obsidian show even before a space has a note", async () => {
+  world.spaces = structuredClone(SPACES);
+  const { c, view } = await openNotes();
+  assert.equal(view.current, null);
+  const ui = view.render(c);
+  for (const id of ["send-agent", "open-obsidian"]) {
+    assert.ok(byId(ui, id), `${id} shows`);
+    click(ui, id, c);
+  }
+  await settle(c);
+  assert.ok(!world.execs.some(([cmd]) => cmd === "open" || cmd === "osascript"), "and does nothing yet");
+});
