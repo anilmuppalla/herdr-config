@@ -105,10 +105,12 @@ export default class Notes extends View {
     for (let tries = 0; tries < 3; tries++) {
       await this.loadMap();
       if (this.map[space.id]) return this.map[space.id];
-      // macOS folder names ignore case: Project and project would share one folder.
-      const taken = new Set(Object.values(this.map).map((f) => f.toLowerCase())), base = cleanName(space.name) || "space";
+      // macOS folder names ignore case and accent encoding: Project and project, or CAFÉ
+      // and Café, would share one folder.
+      const key = (f) => f.normalize("NFD").toLowerCase();
+      const taken = new Set(Object.values(this.map).map(key)), base = cleanName(space.name) || "space";
       let folder = base;
-      for (let n = 2; taken.has(folder.toLowerCase()); n++) folder = `${base} ${n}`;
+      for (let n = 2; taken.has(key(folder)); n++) folder = `${base} ${n}`;
       const next = { ...this.map, [space.id]: folder }, text = JSON.stringify(next, null, 2) + "\n";
       try {
         await writeTextFile(mapPath(), text, this.mapText);
@@ -128,10 +130,11 @@ export default class Notes extends View {
 
   /** Shows the active space's last note, or its first, or none. */
   async showSpace(cx) {
-    this.spaceId = activeSpace()?.id ?? null;
+    const id = (this.spaceId = activeSpace()?.id ?? null);
     await this.list();
-    const mine = this.spaceNotes(), last = localStorage.getItem(`current:${this.spaceId}`);
-    const moved = await this.open(mine.includes(last) ? last : mine[0] ?? null, cx, { focus: false });
+    if (id !== this.spaceId) return; // switched again; that switch shows its own notes
+    const mine = this.spaceNotes(), last = localStorage.getItem(`current:${id}`);
+    const moved = await this.open(mine.includes(last) ? last : mine[0] ?? null, cx, { focus: false, space: id });
     this.held = !moved && this.conflict;
   }
 
@@ -144,7 +147,8 @@ export default class Notes extends View {
 
   /** Opens a note. While the open note has a conflict it stays open until Reload or Keep
    *  mine, so its unsaved edits can't be dropped by switching away. */
-  async open(name, cx, { discard = false, focus = true } = {}) {
+  /** `space`: opened for that space, so dropped if another space shows by the time it loads. */
+  async open(name, cx, { discard = false, focus = true, space } = {}) {
     this.picking = false;
     if (this.conflict && !discard) { cx?.notify(); return false; }
     const token = ++this.opening;
@@ -155,7 +159,7 @@ export default class Notes extends View {
     const text = name ? await readTextFile(notePath(name)).catch(() => null) : null;
     // Save what was typed while the next note loaded before letting go of this one.
     while (!discard && !this.conflict && this.editor && this.editor.value() !== (this.saved ?? "")) await this.save();
-    if (token !== this.opening || (this.conflict && !discard)) { cx?.notify(); return false; }
+    if (token !== this.opening || (this.conflict && !discard) || (space !== undefined && space !== this.spaceId)) { cx?.notify(); return false; }
     this.editor?.release();
     this.current = name;
     this.saved = text; // null: the file is absent, and the first save creates it
@@ -274,9 +278,11 @@ export default class Notes extends View {
     const dir = `${home()}/.cache/herdr-notes/clipboard-${Date.now()}`;
     await clipboard("save", dir);
     const count = (await clipboard("set", agentRef(notePath(note)))).stdout.trim();
-    run("pane.focus", { terminal: agent.address });
-    run("terminal.paste");
-    await cx.sleep(500);
+    if (agents().some((a) => a.address === agent.address)) { // closed meanwhile: paste nowhere
+      run("pane.focus", { terminal: agent.address });
+      run("terminal.paste");
+      await cx.sleep(500);
+    }
     await clipboard("restore", dir, count).catch(() => {});
     await exec("rm", ["-rf", dir]).catch(() => {});
   }

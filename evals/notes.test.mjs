@@ -596,3 +596,53 @@ test("review: after a conflict that held up a space switch is resolved, the swit
   assert.equal(world.files[`${DIR}/herdr-app-mods/Plan.md`], "plan\nmine\n");
   assert.equal(view.current, "general-code/Bug");
 });
+
+// Codex check of those fixes, 2026-12-12.
+test("check: an agent closed while Send waits gets nothing pasted, and the clipboard comes back", async () => {
+  sendWorld("claude-code");
+  const { c, view } = await openNotes();
+  world.holdClip = (op) => { if (op === "set") world.agents = world.agents.filter((a) => a.address !== "t1"); };
+  click(view.render(c), "send-agent", c);
+  await settle(c);
+  assert.ok(!world.runs.some(([n]) => n === "terminal.paste"));
+  assert.equal(world.clip.value, "a copied screenshot");
+});
+
+test("check: a slow listing during a space switch doesn't record the old space's note for the new one", async () => {
+  world.spaces = structuredClone(SPACES);
+  world.files[MAP] = JSON.stringify({ s1: "herdr-app-mods", s2: "general-code" });
+  world.files[`${DIR}/herdr-app-mods/Plan.md`] = "plan\n";
+  world.files[`${DIR}/general-code/Bug.md`] = "bug\n";
+  const { c, view } = await openNotes();
+  localStorage.setItem("current:s2", "general-code/Bug");
+  const release = holdReads(`${DIR}/herdr-app-mods/Plan.md`, 1);
+  const reopen = view.showSpace(c); // s1 again, its read held
+  await settle(c);
+  let releaseList;
+  const listing = new Promise((r) => { releaseList = r; });
+  const exec = world.exec;
+  world.exec = async (cmd, args) => (cmd === "sh" && args[2] === "ls" ? (await listing, exec(cmd, args)) : exec(cmd, args));
+  activate("s2");
+  view.render(c); // s2's listing is slow
+  await settle(c);
+  release();
+  await reopen;
+  await settle(c);
+  assert.equal(localStorage.getItem("current:s2"), "general-code/Bug", "s2's last note isn't replaced by s1's");
+  releaseList();
+  await settle(c);
+  assert.equal(view.current, "general-code/Bug");
+});
+
+test("check: folder names that macOS treats as the same (CAFÉ, Café) get separate folders", async () => {
+  world.spaces = structuredClone(SPACES);
+  world.spaces[0].name = "CAFÉ";
+  world.spaces[1].name = "Café";
+  world.files[MAP] = JSON.stringify({ s1: "CAFÉ" });
+  const { c, view } = await openNotes();
+  activate("s2");
+  view.render(c);
+  await settle(c);
+  await view.create("Plan", c);
+  assert.ok(world.files[`${DIR}/Café 2/Plan.md`]);
+});

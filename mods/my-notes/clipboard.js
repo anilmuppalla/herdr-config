@@ -32,15 +32,21 @@ function run(argv) {
     return String(pb.changeCount);
   }
   if (cmd === "restore") {
-    if (String(pb.changeCount) !== b) return "kept";
+    // Load the whole backup first: if any of it is missing, leave the clipboard alone.
     const text = $.NSString.stringWithContentsOfFileEncodingError(`${a}/manifest.json`, $.NSUTF8StringEncoding, $());
-    const manifest = JSON.parse(text.js);
-    pb.clearContents;
-    const items = manifest.map((entry) => {
+    if (!text || text.isNil()) return "no backup";
+    const items = [];
+    for (const entry of JSON.parse(text.js)) {
       const item = $.NSPasteboardItem.alloc.init;
-      for (const [type, file] of entry) item.setDataForType($.NSData.dataWithContentsOfFile(file), type);
-      return item;
-    });
+      for (const [type, file] of entry) {
+        const data = $.NSData.dataWithContentsOfFile(file);
+        if (!data || data.isNil()) return "no backup";
+        item.setDataForType(data, type);
+      }
+      items.push(item);
+    }
+    if (String(pb.changeCount) !== b) return "kept"; // copied since: keep that
+    pb.clearContents;
     if (items.length) pb.writeObjects($(items));
     return "restored";
   }
