@@ -177,6 +177,13 @@
               "content": {
                 "mod": "my-schedules"
               }
+            },
+            {
+              "id": "notes",
+              "type": "block",
+              "content": {
+                "mod": "my-notes"
+              }
             }
           ],
           "active": "files"

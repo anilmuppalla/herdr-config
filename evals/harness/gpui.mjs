@@ -39,7 +39,19 @@ export const v_virtual_list = () => element();
 export const h_virtual_list = () => element();
 export const Scrollbar = { vertical: () => element(), horizontal: () => element(), new: () => element() };
 export const ScrollHandle = { new: () => ({ scroll_to_item() {}, offset: () => ({ x: 0, y: 0 }), content_size: () => ({ width: 0, height: 0 }), viewport_size: () => ({ width: 0, height: 0 }) }) };
-const state = () => ({ value: () => "", set_value() {}, on() {}, set_placeholder() {}, focus() {}, blur() {}, release() {}, set_soft_wrap() {}, set_tab_size() {} });
+// A text state that holds its value and selection like Herdr's. `replace` and `set_value`
+// change the text without events; an eval fires them with `state.emit("change", cx)`.
+const state = (options = {}) => {
+  let value = options.value ?? "", sel = { start: 0, end: 0 };
+  const handlers = {};
+  return {
+    options, value: () => value, set_value(v) { value = String(v); },
+    selected_range: () => sel, set_selected_range(r) { sel = { start: r.start, end: r.end }; },
+    replace(text) { value = value.slice(0, sel.start) + text + value.slice(sel.end); sel = { start: sel.start + text.length, end: sel.start + text.length }; },
+    on(name, fn) { handlers[name] = fn; return true; }, emit: (name, cx) => handlers[name]?.({}, cx),
+    set_placeholder() {}, focus() {}, blur() {}, release() {}, set_soft_wrap() {}, set_tab_size() {},
+  };
+};
 export const InputState = { new: state };
 export const TextareaState = { new: state };
 export const EditorState = { new: state };

@@ -69,7 +69,13 @@ export async function exec(cmd, args = [], opts = {}) {
 }
 export const hc = (args) => exec("hc", args);
 export const readTextFile = async (path) => (world.files ?? {})[path] ?? null;
-export const writeTextFile = async () => true;
+/** Writes into world.files only if the file still holds `expected` (null: absent), as Herdr does. */
+export async function writeTextFile(path, text, expected) {
+  world.files ??= {};
+  if ((world.files[path] ?? null) !== expected) throw new Error(`stale snapshot: ${path}`);
+  world.files[path] = text;
+  return null;
+}
 export const knownAgents = async () => [];
 export const pickFolder = async () => null;
 export const pickFiles = async () => null;
