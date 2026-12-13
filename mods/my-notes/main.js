@@ -41,6 +41,8 @@ export default class Notes extends View {
     this.naming = null;    // InputState while naming a new note
     this.conflict = false; // the file changed on disk under unsaved edits
     this.seq = 0;
+    this.opening = 0;      // the latest open; an older one that finishes late is dropped
+    this.saving = Promise.resolve(); // saves run one at a time, each from the last one's result
     if (checking()) return;
     cx.spawn(async (cx) => {
       await exec("mkdir", ["-p", notesDir()]).catch(() => {});
@@ -70,15 +72,20 @@ export default class Notes extends View {
     } catch { this.notes = []; }
   }
 
+  /** Opens a note. While the open note has a conflict it stays open until Reload or Keep
+   *  mine, so its unsaved edits can't be dropped by switching away. */
   async open(name, cx, { discard = false } = {}) {
+    this.picking = false;
+    if (this.conflict && !discard) return cx?.notify();
+    const token = ++this.opening;
     if (!discard) await this.save();
-    const text = (await readTextFile(notePath(name)).catch(() => null)) ?? "";
+    const text = await readTextFile(notePath(name)).catch(() => null);
+    if (token !== this.opening) return;
     this.editor?.release();
     this.current = name;
-    this.saved = text;
+    this.saved = text; // null: the file is absent, and the first save creates it
     this.conflict = false;
-    this.picking = false;
-    this.editor = this.makeEditor(text);
+    this.editor = this.makeEditor(text ?? "");
     localStorage.setItem("current", name);
     if (!this.preview) this.editor.focus();
     cx?.notify();
@@ -100,10 +107,15 @@ export default class Notes extends View {
   }
 
   /** Writes the open note if it changed. A file changed elsewhere is never overwritten. */
-  async save() {
+  save() {
+    this.saving = this.saving.then(() => this.write());
+    return this.saving;
+  }
+
+  async write() {
     if (!this.editor || !this.current || this.conflict) return;
     const name = this.current, base = this.saved, text = this.editor.value();
-    if (text === base) return;
+    if (text === (base ?? "")) return;
     try {
       await writeTextFile(notePath(name), text, base);
       if (this.current === name) this.saved = text;
@@ -113,7 +125,9 @@ export default class Notes extends View {
   }
 
   async keepMine(cx) {
-    const disk = await readTextFile(notePath(this.current)).catch(() => null);
+    const name = this.current;
+    const disk = await readTextFile(notePath(name)).catch(() => null);
+    if (this.current !== name || !this.conflict) return;
     this.saved = disk;
     this.conflict = false;
     await this.save();

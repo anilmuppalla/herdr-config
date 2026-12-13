@@ -136,3 +136,100 @@ test("Preview renders the note as Markdown", async () => {
   assert.equal(view.preview, true);
   assert.ok(JSON.stringify(view.render(c).kids).includes("first"));
 });
+
+// Codex review of the first build, 2026-12-12: each finding below failed before its fix.
+test("review: switching notes during a conflict keeps the unsaved edits and the banner", async () => {
+  const { c, view } = await openNotes();
+  world.files[`${DIR}/Other.md`] = "other\n";
+  world.files[`${DIR}/Ideas.md`] = "changed elsewhere\n";
+  type(view, c, "mine\n");
+  c.fire();
+  await settle(c);
+  await view.open("Other", c);
+  assert.equal(view.current, "Ideas");
+  assert.equal(view.conflict, true);
+  assert.ok(view.editor.value().endsWith("mine\n"));
+});
+
+/** Holds reads of `path` until the returned function is called. */
+function holdReads(path) {
+  let release;
+  const held = new Promise((r) => { release = r; });
+  world.slowRead = (p) => (p === path ? held : null);
+  return () => { world.slowRead = null; release(); };
+}
+
+test("review: a slow open of one note does not replace a note opened after it", async () => {
+  const { c, view } = await openNotes();
+  world.files[`${DIR}/B.md`] = "b\n";
+  world.files[`${DIR}/C.md`] = "c\n";
+  const release = holdReads(`${DIR}/B.md`);
+  const b = view.open("B", c);
+  await view.open("C", c);
+  release();
+  await b;
+  assert.equal(view.current, "C");
+  assert.equal(view.editor.value(), "c\n");
+});
+
+test("review: two autosaves in a row do not report a false conflict", async () => {
+  const { c, view } = await openNotes();
+  type(view, c, "one\n");
+  const first = view.save();
+  type(view, c, "two\n");
+  const second = view.save();
+  await Promise.all([first, second]);
+  assert.equal(view.conflict, false);
+  assert.equal(world.files[`${DIR}/Ideas.md`], "# Ideas\n\nfirst\none\ntwo\n");
+});
+
+test("review: Keep mine on one note does not touch a note opened meanwhile", async () => {
+  const { c, view } = await openNotes();
+  world.files[`${DIR}/B.md`] = "b\n";
+  world.files[`${DIR}/Ideas.md`] = "theirs\n";
+  type(view, c, "mine\n");
+  c.fire();
+  await settle(c);
+  const release = holdReads(`${DIR}/Ideas.md`);
+  const keep = view.keepMine(c);
+  await view.open("B", c, { discard: true }); // Reload, then B, picked before the read came back
+  release();
+  await keep;
+  assert.equal(world.files[`${DIR}/Ideas.md`], "theirs\n", "A is only overwritten while it is open");
+  type(view, c, "more\n");
+  await view.save();
+  assert.equal(view.conflict, false);
+  assert.equal(world.files[`${DIR}/B.md`], "b\nmore\n");
+});
+
+test("review: a note deleted elsewhere is created again on save, not a conflict", async () => {
+  const { c, view } = await openNotes();
+  delete world.files[`${DIR}/Ideas.md`];
+  await view.open("Ideas", c, { discard: true });
+  type(view, c, "fresh\n");
+  await view.save();
+  assert.equal(view.conflict, false);
+  assert.equal(world.files[`${DIR}/Ideas.md`], "fresh\n");
+});
+
+test("review: Italic inside bold adds italic instead of removing the bold", () => {
+  const t = "**word**";
+  assert.equal(format.apply(t, format.wrap(t, { start: 2, end: 6 }, "*")), "***word***");
+  assert.equal(format.apply(t, format.wrap(t, { start: 0, end: 8 }, "*")), "***word***");
+  const both = "***word***";
+  assert.equal(format.apply(both, format.wrap(both, { start: 3, end: 7 }, "*")), "**word**");
+  assert.equal(format.apply(both, format.wrap(both, { start: 3, end: 7 }, "**")), "*word*");
+});
+
+test("review: Heading at the start of a note that begins with a blank line", () => {
+  const e = format.heading("\ntitle", { start: 0, end: 0 });
+  assert.ok(e.start <= e.end);
+  assert.equal(format.apply("\ntitle", e), "# \ntitle");
+});
+
+test("review: Code keeps backticks in the selection inside one code span", () => {
+  const t = "use `x` now";
+  assert.equal(format.apply(t, format.code(t, { start: 0, end: t.length })), "``use `x` now``");
+  const fenced = "a\n```\nb";
+  assert.equal(format.apply(fenced, format.code(fenced, { start: 0, end: fenced.length })), "````\na\n```\nb\n````");
+});

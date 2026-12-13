@@ -68,7 +68,11 @@ export async function exec(cmd, args = [], opts = {}) {
   return (world.exec && (await world.exec(cmd, args, opts))) ?? { code: 0, stdout: "", stderr: "" };
 }
 export const hc = (args) => exec("hc", args);
-export const readTextFile = async (path) => (world.files ?? {})[path] ?? null;
+/** world.slowRead(path) may return a promise to wait on first, to test reads that come back late. */
+export async function readTextFile(path) {
+  await world.slowRead?.(path);
+  return (world.files ?? {})[path] ?? null;
+}
 /** Writes into world.files only if the file still holds `expected` (null: absent), as Herdr does. */
 export async function writeTextFile(path, text, expected) {
   world.files ??= {};

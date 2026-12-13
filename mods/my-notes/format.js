@@ -2,24 +2,37 @@
 // selection ({start, end}, UTF-16 offsets as the editor reports them) and returns the edit:
 // replace [start, end) with `insert`, then select `select`.
 
+// How many `ch` run from `at` going left (step -1) or right (step 1).
+function run(text, at, step, ch) {
+  let n = 0;
+  while (text[at + n * step] === ch) n++;
+  return n;
+}
+
+// Whether a run of n stars (or backticks) includes this marker: a single marker means
+// italic when the run is odd (*, ***), a double means bold when it is 2 or more.
+const includes = (n, m) => (m === 1 ? n % 2 === 1 : n >= 2);
+
 /** Wraps the selection in `marker` (** for bold), or unwraps it if it is already wrapped. */
 export function wrap(text, { start, end }, marker) {
-  const m = marker.length;
+  const m = marker.length, ch = marker[0];
   const sel = text.slice(start, end);
-  if (sel.length >= 2 * m && sel.startsWith(marker) && sel.endsWith(marker)) {
+  const inL = run(sel, 0, 1, ch), inR = run(sel, sel.length - 1, -1, ch);
+  if (inL < sel.length && includes(inL, m) && includes(inR, m)) {
     const inner = sel.slice(m, -m);
     return { start, end, insert: inner, select: { start, end: start + inner.length } };
   }
-  if (text.slice(start - m, start) === marker && text.slice(end, end + m) === marker) {
+  if (includes(run(text, start - 1, -1, ch), m) && includes(run(text, end, 1, ch), m)) {
     return { start: start - m, end: end + m, insert: sel, select: { start: start - m, end: end - m } };
   }
   return { start, end, insert: marker + sel + marker, select: { start: start + m, end: end + m } };
 }
 
 function lines(text, { start, end }) {
-  const from = text.lastIndexOf("\n", start - 1) + 1;
+  const from = start === 0 ? 0 : text.lastIndexOf("\n", start - 1) + 1;
   let to = text.indexOf("\n", end > start && text[end - 1] === "\n" ? end - 1 : end);
   if (to < 0) to = text.length;
+  to = Math.max(to, from);
   return { from, to, rows: text.slice(from, to).split("\n") };
 }
 
@@ -48,13 +61,23 @@ export function link(text, { start, end }) {
   return { start, end, insert, select: { start: urlAt, end: urlAt + 8 } };
 }
 
-/** Inline code with backticks, or a fenced block when the selection spans lines. */
+// The longest run of backticks in `text`.
+const ticks = (text) => Math.max(0, ...(text.match(/`+/g) ?? []).map((r) => r.length));
+
+/** Inline code with backticks, or a fenced block when the selection spans lines. A selection
+ *  that already holds backticks gets a longer fence, so it stays one code span or block. */
 export function code(text, range) {
-  if (!text.slice(range.start, range.end).includes("\n")) return wrap(text, range, "`");
+  const sel = text.slice(range.start, range.end);
+  if (!sel.includes("\n")) {
+    if (!sel.includes("`")) return wrap(text, range, "`");
+    const fence = "`".repeat(ticks(sel) + 1), pad = /^`|`$/.test(sel) ? " " : "";
+    const insert = fence + pad + sel + pad + fence, at = range.start + fence.length + pad.length;
+    return { start: range.start, end: range.end, insert, select: { start: at, end: at + sel.length } };
+  }
   const { from, to } = lines(text, range);
-  const body = text.slice(from, to);
-  const insert = "```\n" + body + "\n```";
-  return { start: from, end: to, insert, select: { start: from + 4, end: from + 4 + body.length } };
+  const body = text.slice(from, to), fence = "`".repeat(Math.max(3, ticks(body) + 1));
+  const insert = fence + "\n" + body + "\n" + fence, at = from + fence.length + 1;
+  return { start: from, end: to, insert, select: { start: at, end: at + body.length } };
 }
 
 /** Applies an edit to plain text (what the editor ends up holding). */
