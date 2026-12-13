@@ -457,21 +457,28 @@ test("Open in Obsidian saves, then opens the note's file through Obsidian", asyn
   assert.deepEqual(open?.[1], [`obsidian://open?path=${encodeURIComponent(`${DIR}/Ideas.md`)}`]);
 });
 
+// A fake macOS clipboard behind clipboard.js: save copies it aside, set replaces it, and
+// restore puts the saved one back only if nothing was copied since set.
 function sendWorld(app, terminal = "t1") {
   world.spaces = structuredClone(SPACES);
   world.agents = [{ address: "t1", app, space: "s1", status: "idle" }, { address: "t2", app: "codex", space: "s1", status: "idle" }];
   world.focused = { space: "s1", terminal };
-  world.clipboard = "what I had copied";
+  world.clip = { value: "a copied screenshot", count: 1, saved: {} };
   const prev = world.exec;
-  world.exec = (cmd, args) => {
-    if (cmd === "pbpaste") return { code: 0, stdout: world.clipboard, stderr: "" };
-    if (cmd === "sh" && args[2] === "copy") { world.clipboard = args[3]; world.pasted ??= []; return { code: 0, stdout: "", stderr: "" }; }
-    return prev(cmd, args);
+  world.exec = async (cmd, args) => {
+    if (cmd !== "osascript") return prev(cmd, args);
+    const [op, a, b] = args.slice(3), clip = world.clip;
+    await world.holdClip?.(op);
+    if (op === "save") clip.saved[a] = clip.value;
+    if (op === "set") { clip.value = a; clip.count++; }
+    if (op === "restore" && String(clip.count) === b) { clip.value = clip.saved[a]; clip.count++; }
+    return { code: 0, stdout: String(clip.count), stderr: "" };
   };
-  world.files[MAP] = JSON.stringify({ s1: "herdr-app-mods" });
+  world.files[MAP] = JSON.stringify({ s1: "herdr-app-mods", s2: "general-code" });
   world.files[`${DIR}/herdr-app-mods/Plan.md`] = "plan\n";
+  world.files[`${DIR}/general-code/Bug.md`] = "bug\n";
 }
-const copies = () => world.execs.filter(([cmd, args]) => cmd === "sh" && args[2] === "copy").map(([, args]) => args[3]);
+const copies = () => world.execs.filter(([cmd, args]) => cmd === "osascript" && args[3] === "set").map(([, args]) => args[4]);
 
 for (const [app, want] of [["claude-code", `${DIR}/herdr-app-mods/Plan.md `], ["codex", `${DIR}/herdr-app-mods/Plan.md `], ["cursor", `${DIR}/herdr-app-mods/Plan.md `]]) {
   test(`Send to agent types the note into the focused ${app} prompt without pressing Enter`, async () => {
@@ -479,7 +486,8 @@ for (const [app, want] of [["claude-code", `${DIR}/herdr-app-mods/Plan.md `], ["
     const { c, view } = await openNotes();
     click(view.render(c), "send-agent", c);
     await settle(c);
-    assert.deepEqual(copies(), [want, "what I had copied"], "reference pasted, then the clipboard put back");
+    assert.deepEqual(copies(), [want]);
+    assert.equal(world.clip.value, "a copied screenshot", "the clipboard is put back, images too");
     const runs = world.runs.map(([n, a]) => [n, a]);
     assert.deepEqual(runs.slice(-2), [["pane.focus", { terminal: "t1" }], ["terminal.paste", {}]]);
     assert.ok(!world.execs.some(([cmd, args]) => cmd === "hc" && args[0] === "send"), "never hc send, which presses Enter");
@@ -503,4 +511,88 @@ test("Send to agent with no agent focused and several in the space asks which on
   await settle(c);
   assert.deepEqual(copies(), []);
   assert.equal(world.notes.length, 1);
+});
+
+// Codex review of space notes and Send to agent, 2026-12-12.
+test("review: Send pastes the note it was clicked on, even if the space changes meanwhile", async () => {
+  sendWorld("claude-code");
+  const { c, view } = await openNotes();
+  let release;
+  const held = new Promise((r) => { release = r; });
+  world.holdClip = (op) => (op === "save" ? held : null);
+  click(view.render(c), "send-agent", c);
+  await settle(c);
+  activate("s2");
+  view.render(c);
+  await settle(c);
+  assert.equal(view.current, "general-code/Bug");
+  world.holdClip = null;
+  release();
+  await settle(c);
+  assert.deepEqual(copies(), [`${DIR}/herdr-app-mods/Plan.md `]);
+});
+
+test("review: something copied right after Send is kept, and two quick sends keep the original", async () => {
+  sendWorld("claude-code");
+  const { c, view } = await openNotes();
+  click(view.render(c), "send-agent", c);
+  click(view.render(c), "send-agent", c);
+  await settle(c);
+  assert.equal(world.clip.value, "a copied screenshot");
+  const restores = world.execs.filter(([cmd, args]) => cmd === "osascript" && args[3] === "restore");
+  assert.equal(restores.length, 2);
+  // A copy made between set and restore wins: the fake keeps it, as clipboard.js does.
+  world.execs.length = 0;
+  world.holdClip = (op) => { if (op === "restore") { world.clip.value = "copied meanwhile"; world.clip.count++; } };
+  click(view.render(c), "send-agent", c);
+  await settle(c);
+  assert.equal(world.clip.value, "copied meanwhile");
+});
+
+test("review: spaces whose names differ only in case get separate folders", async () => {
+  world.spaces = structuredClone(SPACES);
+  world.spaces[0].name = "Project";
+  world.spaces[1].name = "project";
+  world.files[MAP] = JSON.stringify({ s1: "Project" });
+  const { c, view } = await openNotes();
+  activate("s2");
+  view.render(c);
+  await settle(c);
+  await view.create("Plan", c);
+  assert.ok(world.files[`${DIR}/project 2/Plan.md`]);
+});
+
+test("review: a note created in one space does not open in the space switched to meanwhile", async () => {
+  world.spaces = structuredClone(SPACES);
+  world.files[MAP] = JSON.stringify({ s2: "general-code" });
+  world.files[`${DIR}/general-code/Bug.md`] = "bug\n";
+  const { c, view } = await openNotes();
+  const release = holdReads(MAP, 1);
+  const creating = view.create("Idea", c);
+  await settle(c);
+  activate("s2");
+  view.render(c);
+  release();
+  await creating;
+  await settle(c);
+  assert.ok(world.files[`${DIR}/herdr-app-mods/Idea.md`], "the note is still made in its space");
+  assert.equal(view.current, "general-code/Bug");
+});
+
+test("review: after a conflict that held up a space switch is resolved, the switch happens", async () => {
+  world.spaces = structuredClone(SPACES);
+  world.files[MAP] = JSON.stringify({ s1: "herdr-app-mods", s2: "general-code" });
+  world.files[`${DIR}/herdr-app-mods/Plan.md`] = "plan\n";
+  world.files[`${DIR}/general-code/Bug.md`] = "bug\n";
+  const { c, view } = await openNotes();
+  world.files[`${DIR}/herdr-app-mods/Plan.md`] = "theirs\n";
+  type(view, c, "mine\n");
+  activate("s2");
+  view.render(c);
+  await settle(c);
+  assert.equal(view.current, "herdr-app-mods/Plan", "held by the conflict");
+  click(view.render(c), "conflict-keep", c);
+  await settle(c);
+  assert.equal(world.files[`${DIR}/herdr-app-mods/Plan.md`], "plan\nmine\n");
+  assert.equal(view.current, "general-code/Bug");
 });

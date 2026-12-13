@@ -11,7 +11,7 @@
 // overwritten: a banner offers Reload or Keep mine.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, EditorState, Editor, InputState, Input, TextView } from "gpui-base";
-import { exec, home, theme, settings, readTextFile, writeTextFile, nextCommand, checking, spaces, agents, focused, run, notify } from "herdr";
+import { exec, home, theme, settings, readTextFile, writeTextFile, nextCommand, checking, appHome, spaces, agents, focused, run, notify } from "herdr";
 import * as format from "./format.js";
 
 export const SAVE_MS = 800;
@@ -27,7 +27,8 @@ const baseName = (note) => note.split("/").pop();
 
 /** What Send to agent types: the note's path, which Claude Code, Codex and Cursor all read. */
 export const agentRef = (path) => (/\s/.test(path) ? `"${path}" ` : `${path} `);
-const copy = (text) => exec("sh", ["-c", 'printf %s "$1" | pbcopy', "copy", text]);
+// Saves, sets and restores the clipboard, images and files included (see clipboard.js).
+const clipboard = (...args) => exec("osascript", ["-l", "JavaScript", `${appHome()}/mods/my-notes/clipboard.js`, ...args]);
 
 /** A file name from what the person typed: no slashes or leading dots, no ".md". */
 export const cleanName = (raw) =>
@@ -63,6 +64,8 @@ export default class Notes extends View {
     this.conflicts = 0;    // counts conflicts, so Keep mine answers only the one it was shown for
     this.opening = 0;      // the latest open; an older one that finishes late is dropped
     this.saving = Promise.resolve(); // saves run one at a time, each from the last one's result
+    this.sending = Promise.resolve(); // sends run one at a time, so each puts back the real clipboard
+    this.held = false;     // a conflict held up a space switch; it happens once resolved
     if (checking()) return;
     cx.spawn(async (cx) => {
       await exec("mkdir", ["-p", notesDir()]).catch(() => {});
@@ -102,9 +105,10 @@ export default class Notes extends View {
     for (let tries = 0; tries < 3; tries++) {
       await this.loadMap();
       if (this.map[space.id]) return this.map[space.id];
-      const taken = new Set(Object.values(this.map)), base = cleanName(space.name) || "space";
+      // macOS folder names ignore case: Project and project would share one folder.
+      const taken = new Set(Object.values(this.map).map((f) => f.toLowerCase())), base = cleanName(space.name) || "space";
       let folder = base;
-      for (let n = 2; taken.has(folder); n++) folder = `${base} ${n}`;
+      for (let n = 2; taken.has(folder.toLowerCase()); n++) folder = `${base} ${n}`;
       const next = { ...this.map, [space.id]: folder }, text = JSON.stringify(next, null, 2) + "\n";
       try {
         await writeTextFile(mapPath(), text, this.mapText);
@@ -127,23 +131,31 @@ export default class Notes extends View {
     this.spaceId = activeSpace()?.id ?? null;
     await this.list();
     const mine = this.spaceNotes(), last = localStorage.getItem(`current:${this.spaceId}`);
-    await this.open(mine.includes(last) ? last : mine[0] ?? null, cx, { focus: false });
+    const moved = await this.open(mine.includes(last) ? last : mine[0] ?? null, cx, { focus: false });
+    this.held = !moved && this.conflict;
+  }
+
+  /** Once a conflict is resolved, makes the space switch it held up. */
+  async resolved(cx) {
+    if (!this.held || this.conflict) return;
+    this.held = false;
+    await this.showSpace(cx);
   }
 
   /** Opens a note. While the open note has a conflict it stays open until Reload or Keep
    *  mine, so its unsaved edits can't be dropped by switching away. */
   async open(name, cx, { discard = false, focus = true } = {}) {
     this.picking = false;
-    if (this.conflict && !discard) return cx?.notify();
+    if (this.conflict && !discard) { cx?.notify(); return false; }
     const token = ++this.opening;
     if (!discard) {
       await this.save();
-      if (this.conflict) return cx?.notify(); // the save found an external edit: stay
+      if (this.conflict) { cx?.notify(); return false; } // the save found an external edit: stay
     }
     const text = name ? await readTextFile(notePath(name)).catch(() => null) : null;
     // Save what was typed while the next note loaded before letting go of this one.
     while (!discard && !this.conflict && this.editor && this.editor.value() !== (this.saved ?? "")) await this.save();
-    if (token !== this.opening || (this.conflict && !discard)) return cx?.notify();
+    if (token !== this.opening || (this.conflict && !discard)) { cx?.notify(); return false; }
     this.editor?.release();
     this.current = name;
     this.saved = text; // null: the file is absent, and the first save creates it
@@ -152,6 +164,7 @@ export default class Notes extends View {
     if (name) localStorage.setItem(`current:${this.spaceId}`, name);
     if (focus && !this.preview) this.editor?.focus();
     cx?.notify();
+    return true;
   }
 
   makeEditor(value) {
@@ -200,6 +213,7 @@ export default class Notes extends View {
     this.saved = disk;
     this.conflict = false;
     await this.save();
+    await this.resolved(cx);
     cx.notify();
   }
 
@@ -208,13 +222,14 @@ export default class Notes extends View {
     this.naming?.release();
     this.naming = null;
     if (!name) return cx.notify();
-    const folder = await this.folderFor(activeSpace(), true);
+    const space = activeSpace(), folder = await this.folderFor(space, true);
     const note = folder ? `${folder}/${name}` : name;
     if (!this.notes.includes(note)) {
       await exec("mkdir", ["-p", folder ? `${notesDir()}/${folder}` : notesDir()]).catch(() => {});
       await writeTextFile(notePath(note), `# ${name}\n\n`, null).catch(() => {});
       this.notes.unshift(note);
     }
+    if ((activeSpace()?.id ?? null) !== (space?.id ?? null)) return cx.notify(); // switched away meanwhile
     await this.open(note, cx);
     if (this.preview) this.setMode("edit");
     cx.notify();
@@ -242,20 +257,28 @@ export default class Notes extends View {
     return mine.length === 1 ? mine[0] : null;
   }
 
-  /** Types a reference to the note into the agent's prompt without pressing Enter: Herdr
-   *  pastes it from the clipboard (hc send would submit it), then the clipboard is put back. */
-  async sendToAgent(cx) {
-    if (!this.current) return;
-    const agent = this.sendTarget();
+  /** Types the note's path into the agent's prompt without pressing Enter: Herdr pastes it
+   *  from the clipboard (hc send would submit it). The clipboard is saved first and put back
+   *  after, unless something new was copied meanwhile. The note and agent are the ones shown
+   *  at the click, and sends run one at a time. */
+  sendToAgent(cx) {
+    const note = this.current, agent = this.sendTarget();
+    if (!note) return;
     if (!agent) return notify({ title: "Which agent?", body: "Click the agent's pane, then Send to agent." });
+    this.sending = this.sending.then(() => this.send(note, agent, cx)).catch(() => {});
+    return this.sending;
+  }
+
+  async send(note, agent, cx) {
     await this.save();
-    const before = await exec("pbpaste", []).then((r) => r.stdout, () => "");
-    await copy(agentRef(notePath(this.current)));
+    const dir = `${home()}/.cache/herdr-notes/clipboard-${Date.now()}`;
+    await clipboard("save", dir);
+    const count = (await clipboard("set", agentRef(notePath(note)))).stdout.trim();
     run("pane.focus", { terminal: agent.address });
     run("terminal.paste");
-    if (!before) return;
     await cx.sleep(500);
-    await copy(before).catch(() => {});
+    await clipboard("restore", dir, count).catch(() => {});
+    await exec("rm", ["-rf", dir]).catch(() => {});
   }
 
   get preview() { return this.mode === "preview"; }
@@ -347,7 +370,7 @@ export default class Notes extends View {
       root.child(h_flex().gap(8).px(10).py(6).items_center().rounded(6).bg(t.raised).text_size(12)
         .child(div().flex_1().text_color(t.blocked).child("This note changed on disk."))
         .child(div().id("conflict-reload").cursor_pointer().text_color(t.foreground)
-          .on_click((_e, cx) => cx.spawn((cx) => this.open(this.current, cx, { discard: true })))
+          .on_click((_e, cx) => cx.spawn(async (cx) => { await this.open(this.current, cx, { discard: true }); await this.resolved(cx); }))
           .child("Reload"))
         .child(div().id("conflict-keep").cursor_pointer().text_color(t.foreground)
           .on_click((_e, cx) => cx.spawn((cx) => this.keepMine(cx)))
