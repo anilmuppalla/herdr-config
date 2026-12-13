@@ -26,4 +26,5 @@ Codex and Cursor each write it, so an eval can check that a script treats all th
 | `three-agents.test.mjs`, `test_three_agents.py` | Mods must work with Claude Code, Codex and Cursor; the OPE-54 Cursor PRs were missing from the PRs panel |
 | `test_agent_code_in_one_place.py` | Mods each found sessions their own way and covered different agents |
 | `notes.test.mjs` | "add a rich markdown editor to the side panel": the Notes panel, its autosave, toolbar and conflict handling |
+| `panel-closed-card.test.mjs` | The closed right panel should be a card (machine, Open in Cursor, branch, Changes +/−), not an icon rail |
 | `test_session_finder.py`, the review section of `three-agents.test.mjs` | Review findings on the shared session finder, the board, reopen and the reply viewer |
