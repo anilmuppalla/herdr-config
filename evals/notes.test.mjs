@@ -334,3 +334,30 @@ test("the closed panel's rail has a Notes button that opens Notes", async () => 
   click(tabs.render(c), "panel-notes", c);
   assert.ok(world.runs.some(([n, a]) => n === "layout.show" && a.id === "notes"));
 });
+
+// Feedback 2026-12-12: "I want a rich text editor - my plan is to use to write down longer
+// thoughts that I can then use in agent session". Herdr has no rich-text widget, so the
+// closest is Split: the editor above a preview that follows every keystroke.
+test("Split shows the editor and a preview that updates as you type", async () => {
+  const { c, view } = await openNotes();
+  click(view.render(c), "mode-split", c);
+  let notified = 0;
+  c.notify = () => { notified++; };
+  type(view, c, "a new thought\n");
+  assert.ok(notified > 0, "typing redraws the preview");
+  const ui = view.render(c);
+  assert.ok(byId(ui, "tool-bold"), "toolbar shows in Split");
+  assert.ok(byId(ui, "notes-split-preview"), "preview shows in Split");
+  assert.ok(JSON.stringify(ui.kids).includes("a new thought"));
+});
+
+test("Split is remembered and cmd-e cycles Edit, Split, Preview", async () => {
+  let { c, view } = await openNotes();
+  click(view.render(c), "mode-split", c);
+  ({ c, view } = await openNotes());
+  assert.equal(view.mode, "split");
+  world.commands.push("toggle-preview");
+  view.init({}, c);
+  await settle(c);
+  assert.equal(view.mode, "preview");
+});

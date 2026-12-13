@@ -1,7 +1,8 @@
 // Notes in the right side panel. Each note is a Markdown file in ~/notes, so any other
 // editor can open it too. The editor highlights Markdown as you type (headings and bold in
 // bold, code, lists, quotes and links in color), the toolbar and cmd-b / cmd-i / cmd-k
-// format the selection, Preview shows the rendered note, and every change is saved about a
+// format the selection, Split shows a live preview under the editor, Preview shows only the
+// rendered note (cmd-e cycles Edit, Split, Preview), and every change is saved about a
 // second after typing stops. If the file changed on disk since it was opened, nothing is
 // overwritten: a banner offers Reload or Keep mine.
 import { View, div, svg } from "gpui-kit";
@@ -10,6 +11,7 @@ import { exec, home, theme, settings, readTextFile, writeTextFile, nextCommand, 
 import * as format from "./format.js";
 
 export const SAVE_MS = 800;
+const MODES = ["edit", "split", "preview"]; // Split: the editor above a live preview
 const ICON = (name) => `mods/my-notes/${name}.svg`;
 
 export const notesDir = () => `${home()}/notes`;
@@ -36,7 +38,8 @@ export default class Notes extends View {
     this.current = null;   // open note's name
     this.saved = null;     // what the open note's file held when last read or written
     this.editor = null;
-    this.preview = localStorage.getItem("preview") === "1";
+    const mode = localStorage.getItem("mode") ?? (localStorage.getItem("preview") === "1" ? "preview" : "edit");
+    this.mode = MODES.includes(mode) ? mode : "edit";
     this.picking = false;  // the note list is showing
     this.naming = null;    // InputState while naming a new note
     this.conflict = false; // the file changed on disk under unsaved edits
@@ -56,7 +59,7 @@ export default class Notes extends View {
         const command = await nextCommand();
         const tool = TOOLS.find((t) => t.id === command);
         if (tool) this.format(tool, cx);
-        if (command === "toggle-preview") this.setPreview(!this.preview);
+        if (command === "toggle-preview") this.setMode(MODES[(MODES.indexOf(this.mode) + 1) % MODES.length]);
         cx.notify();
       }
     });
@@ -106,6 +109,7 @@ export default class Notes extends View {
         link: t.dim, keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.dim },
     });
     editor.on("change", (_e, cx) => {
+      if (this.mode === "split") cx.notify();
       const seq = ++this.seq;
       cx.timer.after(SAVE_MS, (cx) => { if (seq === this.seq) cx.spawn(async (cx) => { await this.save(); cx.notify(); }); });
     });
@@ -156,7 +160,7 @@ export default class Notes extends View {
       this.notes.unshift(name);
     }
     await this.open(name, cx);
-    this.setPreview(false);
+    if (this.preview) this.setMode("edit");
     cx.notify();
   }
 
@@ -168,10 +172,12 @@ export default class Notes extends View {
     cx.notify();
   }
 
-  setPreview(on) {
-    this.preview = on;
-    localStorage.setItem("preview", on ? "1" : "0");
-    if (!on) this.editor?.focus();
+  get preview() { return this.mode === "preview"; }
+
+  setMode(mode) {
+    this.mode = mode;
+    localStorage.setItem("mode", mode);
+    if (!this.preview) this.editor?.focus();
   }
 
   format(tool, _cx) {
@@ -194,7 +200,7 @@ export default class Notes extends View {
   header(t) {
     const segment = (id, label, on) => div().id(id).px(8).h(22).flex().items_center().rounded(5).cursor_pointer()
       .text_size(12).text_color(on ? t.foreground : t.muted).when(on, (el) => el.bg(t.selected))
-      .on_click((_e, cx) => { this.setPreview(id === "mode-preview"); cx.notify(); })
+      .on_click((_e, cx) => { this.setMode(id.slice(5)); cx.notify(); })
       .child(label);
     return h_flex().h(32).flex_none().gap(4).items_center()
       .child(h_flex().id("note-picker").flex_1().min_w(0).h(28).px(8).gap(6).items_center().rounded(6).cursor_pointer()
@@ -205,7 +211,8 @@ export default class Notes extends View {
         .child(svg(ICON("chevron-down")).size(12).flex_none().text_color(t.dim)))
       .child(this.iconButton("new-note", "plus", (_e, cx) => this.startNaming(cx), t))
       .child(h_flex().p(2).gap(2).rounded(7).bg(t.surface)
-        .child(segment("mode-edit", "Edit", !this.preview))
+        .child(segment("mode-edit", "Edit", this.mode === "edit"))
+        .child(segment("mode-split", "Split", this.mode === "split"))
         .child(segment("mode-preview", "Preview", this.preview)));
   }
 
@@ -250,15 +257,19 @@ export default class Notes extends View {
           .child("Keep mine")));
     }
 
+    const preview = (id) => TextView.markdown(id, this.editor.value()).selectable(true).scrollable(true).size_full();
     if (this.preview) {
-      return root.child(div().flex_1().min_h(0).px(10).py(6).rounded(8).bg(t.background)
-        .child(TextView.markdown(`preview-${this.current}`, this.editor.value()).selectable(true).scrollable(true).size_full()));
+      return root.child(div().flex_1().min_h(0).px(10).py(6).rounded(8).bg(t.background).child(preview(`preview-${this.current}`)));
     }
 
-    return root
-      .child(h_flex().h(28).flex_none().gap(2).items_center().children(
-        TOOLS.map((tool) => this.iconButton(`tool-${tool.id}`, tool.icon, (_e, cx) => { this.format(tool, cx); cx.notify(); }, t))))
+    root.child(h_flex().h(28).flex_none().gap(2).items_center().children(
+      TOOLS.map((tool) => this.iconButton(`tool-${tool.id}`, tool.icon, (_e, cx) => { this.format(tool, cx); cx.notify(); }, t))))
       .child(div().flex_1().min_h(0).rounded(8).bg(t.background).py(6)
         .child(Editor.new(this.editor).text_size(14).size_full()));
+    if (this.mode === "split") {
+      root.child(div().id("notes-split-preview").flex_1().min_h(0).px(10).py(6).rounded(8).bg(t.background)
+        .border(1).border_color(t.border).child(preview(`split-${this.current}`)));
+    }
+    return root;
   }
 }
