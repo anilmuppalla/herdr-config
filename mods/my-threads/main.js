@@ -1,16 +1,20 @@
 // The left sidebar as T3Code draws it: every tab is a thread. Active threads are cards that show
-// their space, how long since they changed, Settle (Herdr's tab.settle), their title, machine and
-// agent with a status dot. Settled threads are one-line rows in a section at the bottom; showing
-// one brings it back. Every size follows the UI text size. Folded to a rail, the sidebar shows
-// one agent icon per active thread.
+// their space, how long since they changed (Settle on hover), their title, machine and agent with
+// a status dot. Settled threads are one-line rows in a section at the bottom (Un-settle on hover).
+// Settle follows T3Code: the open thread hands over to the next, an Undo toast follows, and
+// threads quiet for 7 days settle by themselves. Every size follows the UI text size. Folded to a
+// rail, the sidebar shows one agent icon per active thread.
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { spaces, panes, agents, terminals, setAgentOrder, run, exec, theme, shared, setShared, settings, layout, window, checking } from "herdr";
+import { spaces, panes, agents, terminals, setAgentOrder, run, exec, theme, shared, setShared, settings, layout, window, notify, checking } from "herdr";
 
 const CHROME = "mods/workspace-chrome";
 const ICONS = "mods/my-threads";
 const FOLD_KEY = "threads.settled.folded";
 const SETTLED_SHOWN = 10;
+// T3Code settles a thread after 7 days without activity, unless it is working or waiting on you.
+const AUTO_SETTLE_MS = 7 * 86400000;
+const AUTO_CHECK_MS = 10 * 60000;
 
 function find(node, id) {
   if (!node || typeof node !== "object") return null;
@@ -104,7 +108,11 @@ export default class Threads extends View {
     this.computer = "This computer";
     this.order = "";
     this.publishOrder = setAgentOrder;
+    this.hovered = null; // the card or row under the pointer: its age gives way to Settle or Un-settle
+    this.autoAsked = new Set(); // tabs auto-settle already asked to settle
     if (checking()) return;
+    cx.timer.every(AUTO_CHECK_MS, () => this.autoSettle(Date.now()));
+    cx.spawn(async () => this.autoSettle(Date.now()));
     cx.spawn(async (cx) => {
       for (const [cmd, args] of [["scutil", ["--get", "ComputerName"]], ["hostname", ["-s"]]]) {
         try {
@@ -165,6 +173,49 @@ export default class Threads extends View {
     run("tab.select", { id: x.id }); // showing a settled tab also unsettles it
   }
 
+  // As T3Code: settling the open thread first opens the next active one below it (wrapping),
+  // then a toast offers to undo.
+  settle(x) {
+    if (x.selected) {
+      const active = this.threads().active, i = active.findIndex((y) => y.id === x.id);
+      const next = [...active.slice(i + 1), ...active.slice(0, Math.max(i, 0))].find((y) => y.id !== x.id);
+      if (next) this.show(next);
+    }
+    run("tab.settle", { id: x.id });
+    this.hovered = null;
+    notify({ title: "Thread settled", body: `${x.title}. Click to undo.`, timeout: 5000, action: { name: "tab.unsettle", args: { id: x.id } } });
+  }
+
+  // Threads quiet for 7 days settle by themselves, as in T3Code: not one that is working, needs
+  // you, finished unseen, or open. Last activity is the tab's last change or its agents' last
+  // report; a tab with neither (a shell since Herdr started) is left alone.
+  // Herdr dates only agents' state changes, so a tab running some other program (a dev server)
+  // is never taken for quiet. Asked once per stretch of quiet: new activity can settle it again.
+  autoSettle(now) {
+    const since = new Map(), busy = new Set();
+    for (const a of agents()) if (a.since != null) since.set(a.tab, Math.max(since.get(a.tab) ?? 0, a.since));
+    for (const p of panes()) if (p.terminal && !p.program?.shell && !p.program?.agent && !p.status) busy.add(p.tab);
+    for (const x of this.threads().active) {
+      if (x.selected || LOUD.has(x.tab.status) || busy.has(x.id)) continue;
+      const last = Math.max(x.tab.changed_at ?? 0, since.get(x.id) ?? 0);
+      const key = `${x.id}@${last}`;
+      if (!last || now - last < AUTO_SETTLE_MS || this.autoAsked.has(key)) continue;
+      this.autoAsked.add(key);
+      run("tab.settle", { id: x.id });
+    }
+  }
+
+  // Hover belongs to a card or a settled row, not the tab: one that changes list under the
+  // pointer gets no exit event, and must not come back hovered.
+  hoverKey = (x) => `${x.id}:${x.tab.settled ? "settled" : "active"}`;
+  hoverable(el, x) {
+    const key = this.hoverKey(x);
+    return el.on_hover((on, cx) => {
+      if (on) this.hovered = key; else if (this.hovered === key) this.hovered = null;
+      cx.notify();
+    });
+  }
+
   mark(t, x, px, dim) {
     return div().size(px).flex_none().rounded(px / 4).bg(dim ? t.raised : spaceFill(t, x.space.id)).flex().items_center().justify_center()
       .text_size(px * 0.45).font_bold().text_color(dim ? t.dim : "#ffffff").child(initials(x.space.name));
@@ -176,21 +227,20 @@ export default class Threads extends View {
     const tip = [space.name, x.machine, x.lead.branch ?? space.branch, x.lead.program?.name].filter(Boolean).join(" · ");
     const settleBtn = h_flex().id(`thread-${x.id}-settle`).flex_none().gap(S(3)).px(S(5)).h(S(20)).items_center().rounded(S(5))
       .text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
-      .on_click((_e, cx) => { cx.stop_propagation(); run("tab.settle", { id: tab.id }); })
+      .on_click((_e, cx) => { cx.stop_propagation(); this.settle(x); })
       .child(svg(`${CHROME}/check.svg`).size(S(12)).flex_none())
       // In a narrow sidebar the word goes and the tooltip says it, so the button stays on the card.
       .when(sidebarPx() >= S(260), (el) => el.child("Settle")).when(sidebarPx() < S(260), (el) => el.tooltip("Settle"));
-    return v_flex().id(`thread-${x.id}`).flex_none().gap(S(4)).px(S(10)).py(S(8)).rounded(S(8))
+    const hovered = this.hovered === this.hoverKey(x);
+    return this.hoverable(v_flex().id(`thread-${x.id}`), x).flex_none().gap(S(4)).px(S(10)).py(S(8)).rounded(S(8))
       .bg(x.selected ? t.selected : t.surface).border(1).border_color(x.selected ? t.border : "#00000000")
       .cursor_pointer().when(!x.selected, (el) => el.hover((s) => s.bg(t.hover))).tooltip(tip)
       .on_click(() => this.show(x))
       .child(h_flex().min_w(0).gap(S(7)).items_center().text_size(S(12)).text_color(t.muted)
         .child(this.mark(t, x, S(16), false))
         .child(div().id(`thread-${x.id}-space`).flex_1().min_w(0).truncate().text_size(S(12)).child(space.name))
-        .child(h_flex().flex_none().gap(S(4)).items_center()
-          .child(svg(`${CHROME}/clock.svg`).size(S(12)).flex_none())
-          .when(tab.changed_at != null, (el) => el.child(age(tab.changed_at))))
-        .child(settleBtn))
+        .when(!hovered && tab.changed_at != null, (el) => el.child(div().flex_none().child(age(tab.changed_at))))
+        .when(hovered, (el) => el.child(settleBtn)))
       .child(div().id(`thread-${x.id}-title`).min_w(0).truncate().text_size(S(14)).text_color(t.foreground).child(x.title))
       .child(h_flex().min_w(0).gap(S(7)).items_center()
         .child(svg(space.machine ? `${CHROME}/server.svg` : `${ICONS}/laptop.svg`).size(S(13)).flex_none().text_color(t.muted))
@@ -200,12 +250,18 @@ export default class Threads extends View {
 
   // A settled thread: one line, its space's mark dimmed, its title and how long it has been settled.
   row(t, x, S) {
-    return h_flex().id(`thread-${x.id}`).flex_none().h(S(30)).px(S(10)).gap(S(8)).items_center().rounded(S(6))
+    const hovered = this.hovered === this.hoverKey(x);
+    const unsettle = div().id(`thread-${x.id}-unsettle`).flex_none().px(S(5)).h(S(22)).flex().items_center().rounded(S(5))
+      .text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.raised).text_color(t.foreground)).tooltip("Un-settle thread")
+      .on_click((_e, cx) => { cx.stop_propagation(); this.hovered = null; run("tab.unsettle", { id: x.id }); })
+      .child(svg(`${ICONS}/undo.svg`).size(S(14)).flex_none());
+    return this.hoverable(h_flex().id(`thread-${x.id}`), x).flex_none().h(S(30)).px(S(10)).gap(S(8)).items_center().rounded(S(6))
       .cursor_pointer().hover((s) => s.bg(t.hover)).tooltip(`${x.space.name} · ${x.machine}`)
       .on_click(() => this.show(x))
       .child(this.mark(t, x, S(16), true))
       .child(div().id(`thread-${x.id}-title`).flex_1().min_w(0).truncate().text_size(S(13)).text_color(t.muted).child(x.title))
-      .when(x.tab.settled_at != null, (el) => el.child(div().flex_none().text_size(S(12)).text_color(t.dim).child(age(x.tab.settled_at))));
+      .when(!hovered && x.tab.settled_at != null, (el) => el.child(div().flex_none().text_size(S(12)).text_color(t.dim).child(age(x.tab.settled_at))))
+      .when(hovered, (el) => el.child(unsettle));
   }
 
   rail(t, list) {

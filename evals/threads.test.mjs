@@ -58,6 +58,7 @@ async function sidebar() {
   await settle(c);
   return { view, c, el: view.render(c) };
 }
+const hover = (view, el, id, c) => { byId(el, id).handlers.on_hover(true, c); return view.render(c); };
 const cardIds = (el) => walk(el).flatMap((e) => e.ids).filter((id) => /^thread-[^-]+$/.test(id));
 
 test("Active and Settled lists hold every tab with a terminal; mod-only tabs are left out", async () => {
@@ -68,11 +69,11 @@ test("Active and Settled lists hold every tab with a terminal; mod-only tabs are
   assert.ok(!byId(el, "thread-home"), "a Home tab with only a mod pane is not a thread");
 });
 
-test("a card shows space, age, Settle, title, machine and agent, each line truncating", async () => {
+test("a card shows space, age, title, machine and agent, each line truncating", async () => {
   const { el } = await sidebar();
   const card = byId(el, "thread-t1");
   const words = text(card);
-  for (const w of ["AS", "Anil's Suno Success", "4m", "Settle", "Thread Context Unknown", "Anil’s MacBook Pro"])
+  for (const w of ["AS", "Anil's Suno Success", "4m", "Thread Context Unknown", "Anil’s MacBook Pro"])
     assert.ok(words.includes(w), `${w} missing from: ${words}`);
   assert.ok(!words.includes("✳"), "the agent's status glyph is dropped from the title");
   for (const id of ["thread-t1-space", "thread-t1-title", "thread-t1-machine"])
@@ -95,11 +96,72 @@ test("clicking a card shows its space and tab", async () => {
 });
 
 test("Settle acts on that tab only; a settled row shows its tab, which brings it back", async () => {
-  const { el, c } = await sidebar();
-  click(el, "thread-t2-settle", c);
+  const { view, el, c } = await sidebar();
+  click(hover(view, el, "thread-t2", c), "thread-t2-settle", c);
   assert.deepEqual(world.runs, [["tab.settle", { id: "t2" }]]);
   click(el, "thread-t3", c);
   assert.deepEqual(world.runs.slice(1), [["space.select", { id: "s2" }], ["tab.select", { id: "t3" }]]);
+});
+
+// Feedback 2026-12-12: "learn how settle works in T3 and apply it here, also add an un-settle
+// thread like in the [screenshot] if I want to recover a thread". T3Code (apps/web Sidebar.tsx,
+// SidebarThreadRow.tsx, docs/user/thread-sidebar.md): a row shows its age, and hovering swaps it
+// for Settle (the clock beside it is Snooze, which Herdr lacks); a settled row's age swaps for
+// an Un-settle button; settling the open thread opens the next active one; an Undo toast
+// follows; threads idle for 7 days settle by themselves unless working or waiting on you.
+test("T3: the age shows until hover, then Settle takes its place; no clock", async () => {
+  const { view, el, c } = await sidebar();
+  assert.ok(!byId(el, "thread-t2-settle"), "no Settle before hover");
+  assert.ok(!walk(byId(el, "thread-t2")).some((e) => e.calls.some(([n, v]) => n === "child" && v === "Settle")));
+  const hovered = hover(view, el, "thread-t2", c);
+  assert.match(text(byId(hovered, "thread-t2-settle")), /Settle/);
+  assert.ok(!text(byId(hovered, "thread-t2")).includes("now"), "the age gives way");
+});
+
+test("T3: hovering a settled row shows Un-settle, which moves it back without opening it", async () => {
+  const { view, el, c } = await sidebar();
+  assert.ok(!byId(el, "thread-t3-unsettle"), "hidden until hover");
+  const hovered = hover(view, el, "thread-t3", c);
+  const btn = byId(hovered, "thread-t3-unsettle");
+  assert.ok(btn.calls.some(([n, v]) => n === "tooltip" && v === "Un-settle thread"));
+  click(hovered, "thread-t3-unsettle", c);
+  assert.deepEqual(world.runs, [["tab.unsettle", { id: "t3" }]]);
+});
+
+test("T3: settling the open thread opens the next active one first", async () => {
+  const { view, el, c } = await sidebar();
+  click(hover(view, el, "thread-t1", c), "thread-t1-settle", c);
+  assert.deepEqual(world.runs, [["space.select", { id: "s3" }], ["tab.select", { id: "t4" }], ["tab.settle", { id: "t1" }]]);
+  world.runs = [];
+  world.spaces[2].tabs[0].active = false; world.spaces[2].active = false;
+  world.spaces[0].active = false; world.spaces[2].active = true; world.spaces[2].tabs[0].active = true;
+  const el2 = view.render(c);
+  click(hover(view, el2, "thread-t4", c), "thread-t4-settle", c);
+  assert.deepEqual(world.runs.slice(0, 2), [["space.select", { id: "s2" }], ["tab.select", { id: "t2" }]], "wraps to the top");
+});
+
+test("T3: settling shows a toast that un-settles the thread when clicked", async () => {
+  const { view, el, c } = await sidebar();
+  click(hover(view, el, "thread-t2", c), "thread-t2-settle", c);
+  const n = world.notes.at(-1);
+  assert.deepEqual(n.action, { name: "tab.unsettle", args: { id: "t2" } });
+  assert.equal(n.timeout, 5000);
+});
+
+test("T3: threads idle for 7 days settle by themselves, unless working, waiting on you or open", async () => {
+  const DAY = 86400000;
+  world.spaces[0].tabs[0].changed_at = NOW - 8 * DAY; // open: stays
+  world.spaces[1].tabs[0].changed_at = NOW - 8 * DAY; // working: stays
+  world.spaces[2].tabs[0].changed_at = NOW - 8 * DAY; // blocked: stays
+  world.spaces[1].tabs.push(tab("old", { changed_at: NOW - 8 * DAY }), tab("new", { changed_at: NOW - 6 * DAY }), tab("unknown"));
+  for (const id of ["old", "new", "unknown"])
+    world.panes.push({ pane: `p-${id}`, terminal: `a-${id}`, tab: id, title: id, name: null, cwd: "/y", branch: "fix", status: null, program: zsh, focused: false });
+  const { view } = await sidebar();
+  view.autoSettle(NOW);
+  assert.deepEqual(world.runs, [["tab.settle", { id: "old" }]]);
+  view.autoSettle(NOW);
+  assert.equal(world.runs.length, 1, "asked once");
+  assert.equal(world.notes.length, 0, "no toast for automatic settling");
 });
 
 // Feedback 2026-12-12: "and also a Settled section at the bottom" (T3Code's sidebar).
@@ -211,9 +273,36 @@ test("card text follows the UI text size, T3's sizes at the default", async () =
 // big UI text size Settle ran past the card's edge.
 test("Settled never takes more than about half the sidebar; a narrow card keeps Settle as an icon", async () => {
   world.layout = { id: "root", type: "row", children: [{ id: "sidebar", type: "column", size: { px: 200 }, children: [] }] };
-  const { el } = await sidebar();
+  const { view, el, c } = await sidebar();
   assert.ok(byId(el, "settled").calls.some(([n, v]) => n === "max_h" && v === "45%"));
-  const btn = byId(el, "thread-t2-settle");
+  const btn = byId(hover(view, el, "thread-t2", c), "thread-t2-settle");
   assert.ok(!text(btn).includes("Settle"), "no word");
   assert.ok(btn.calls.some(([n, v]) => n === "tooltip" && v === "Settle"), "tooltip");
+});
+
+// Review 2026-12-12 (Codex): auto-settle took a state change as proof of quiet, so a tab running a
+// program (a dev server) could settle; a thread auto-settled once never could again; a card that
+// settled under the pointer kept its hover as a settled row.
+test("auto-settle leaves tabs running a program alone, and asks again after new activity", async () => {
+  const DAY = 86400000;
+  world.spaces[1].tabs.push(tab("srv", { changed_at: NOW - 8 * DAY }), tab("quiet", { changed_at: NOW - 8 * DAY }));
+  const vite = { key: "vite", name: "Vite", icon: null, tint: false, agent: false, shell: false };
+  world.panes.push(
+    { pane: "p-srv", terminal: "a-srv", tab: "srv", title: "vite", name: null, cwd: "/y", branch: "fix", status: null, program: vite, focused: false },
+    { pane: "p-quiet", terminal: "a-quiet", tab: "quiet", title: "q", name: null, cwd: "/y", branch: "fix", status: null, program: claude, focused: false });
+  const { view } = await sidebar();
+  view.autoSettle(NOW);
+  assert.deepEqual(world.runs, [["tab.settle", { id: "quiet" }]]);
+  const quiet = world.spaces[1].tabs.find((x) => x.id === "quiet");
+  quiet.changed_at = NOW; // brought back and used
+  view.autoSettle(NOW + 8 * DAY);
+  assert.deepEqual(world.runs.at(-1), ["tab.settle", { id: "quiet" }], "asked again");
+});
+
+test("a card that settles under the pointer is not a hovered settled row", async () => {
+  const { view, el, c } = await sidebar();
+  hover(view, el, "thread-t2", c);
+  world.spaces[1].tabs[0].settled = true;
+  world.spaces[1].tabs[0].settled_at = NOW;
+  assert.ok(!byId(view.render(c), "thread-t2-unsettle"));
 });
