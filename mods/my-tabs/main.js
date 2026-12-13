@@ -1,5 +1,5 @@
 import { View, div, svg, image } from "gpui-kit";
-import { h_flex, v_flex, ScrollHandle } from "gpui-base";
+import { h_flex, v_flex } from "gpui-base";
 import { spaces, panes, run, openOverlay, theme, window, shared, setShared, layout, settings, terminals, props, nextCommand, checking } from "herdr";
 
 function find(node, id) {
@@ -76,8 +76,6 @@ function closePanel() {
 
 export default class Tabs extends View {
   init(_props, cx) {
-    this.pressed = null;
-    this.scroll = ScrollHandle.new();
     // my-tabs.new-tab (cmd-t): a terminal tab in the space's own folder. Plain tab.new starts
     // where the focused pane is, which may be an agent's worktree. Only the tab bar copy listens.
     if (checking() || props()?.part) return;
@@ -139,49 +137,35 @@ export default class Tabs extends View {
     if (left && left !== this.lastTabs.selected) run("tab.select", { id: left });
   }
 
+  // The top bar is a title bar for the selected thread: the threads sidebar switches between
+  // a space's tabs, so the other tabs are not listed here.
   render() {
     if (props()?.part === "panel-head") return this.renderHead();
     const t = theme();
     const space = spaces().find(p => p.active);
     // Settled tabs are put away: a pinned space's Home while other tabs are open.
-    const shown = (space?.tabs ?? []).filter(tab => !tab.settled);
-    this.selectLeftOnClose(space, shown);
-    const active = shown.findIndex(tab => tab.active);
-    const selected = shown[active]?.id;
-    if (selected !== this.selected || active !== this.selectedIndex) {
-      this.selected = selected;
-      this.selectedIndex = active;
-      if (active >= 0) this.scroll.scroll_to_item(active);
-    }
+    this.selectLeftOnClose(space, (space?.tabs ?? []).filter(tab => !tab.settled));
+    const c = space?.tabs.find(tab => tab.active);
     const stop = (_e, cx) => cx.stop_propagation();
     const button = (id, label, action) => div().id(id).size(26).flex_none().flex().items_center().justify_center().rounded(6).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
       .on_mouse_down("left", stop).on_click(action).child(label);
     const allPanes = panes(), titles = new Map(terminals().map(x => [x.address, x.labels?.["claude.title"]]));
-    const item = (c, i) => {
+    const title = () => {
       const lead = allPanes.find(p => p.tab === c.id && p.program?.agent)
         ?? allPanes.find(p => p.tab === c.id && p.terminal && !p.program?.shell)
         ?? allPanes.find(p => p.tab === c.id);
       const program = lead?.program;
       const autoNamed = !c.named || c.name === program?.name || c.name === "Cursor";
       const name = autoNamed ? sessionName(lead, titles) ?? c.name : c.name;
-      return h_flex().id(`tab-${c.id}`).h(29).px(10).gap(7).rounded(7).items_center().flex_none().text_size(12.8)
-        // A rename or status dot on this or an earlier tab can push the active one out.
-        .when(i <= active, el => el.on_size_change((_size, cx) => { this.scroll.scroll_to_item(active); cx.notify(); }))
-        .border(1).border_color(c.active ? t.accent : t.chrome).bg(c.active ? t.selected : t.chrome).text_color(c.active ? t.foreground : t.muted)
-        .hover(s => s.bg(t.hover))
-        .on_mouse_down("left", (e, cx) => { cx.stop_propagation(); this.pressed = i; if (e.click_count === 2) run("tab.rename", { id: c.id }); })
-        .on_mouse_up("left", () => {
-          const from = this.pressed; this.pressed = null;
-          if (from !== null && from !== i) run("tab.move", { id: shown[from].id, index: space.tabs.findIndex(x => x.id === c.id) + 1 });
-          else run("tab.select", { id: c.id });
-        })
+      return h_flex().id("title").flex_1().min_w(0).h(29).gap(7).items_center().text_size(12.8).text_color(t.foreground)
+        .on_mouse_down("left", (e, cx) => { if (e.click_count === 2) { cx.stop_propagation(); run("tab.rename", { id: c.id }); } })
         .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "my-menu", kind: "popup", width: 220, props: { tab: "tab", target: { id: c.id, space: space.id } } }); })
         .when(Boolean(program?.icon), el => el.child(program.tint ? svg(program.icon).size(14).text_color(t.muted) : image(program.icon).size(14)))
-        .child(div().max_w(170).truncate().child(c.zoomed ? `${name} Z` : name))
+        .child(div().min_w(0).truncate().child(c.zoomed ? `${name} Z` : name))
         .when(c.status === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
         .when(c.status === "blocked" || c.status === "done", el => el.child(div().size(6).rounded(3).bg(t[c.status])))
         // A pinned space's Home tab (my-space-home) keeps the space open: no close button.
-        .when(c.active && !((shared("space.pinned") ?? []).includes(space.id) && panes().some(p => p.tab === c.id && p.mod === "my-space-home")), el => el.child(div().id(`close-${c.id}`).text_color(t.dim).on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); run("tab.close", { id: c.id }); }).child(svg("mods/pane/close.svg").size(12))));
+        .when(!((shared("space.pinned") ?? []).includes(space.id) && allPanes.some(p => p.tab === c.id && p.mod === "my-space-home")), el => el.child(div().id(`close-${c.id}`).flex_none().text_color(t.dim).on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); run("tab.close", { id: c.id }); }).child(svg("mods/pane/close.svg").size(12))));
     };
     const root = layout(), sidebar = find(root, "sidebar"), w = window();
     // Old saved rails and a dragged-narrow sidebar can be smaller than the window buttons.
@@ -189,10 +173,7 @@ export default class Tabs extends View {
       ? Math.max(10, (root.traffic_lights[0] + 64) / settings().zoom - (sidebar?.hidden ? 0 : sidebar?.size?.px ?? 0))
       : 10;
     return h_flex().size_full().min_w(0).px(10).pl(lightsPadding).gap(3).items_center().bg(t.chrome).border_b(1).border_color(t.border)
-      .on_mouse_up("left", () => { this.pressed = null; })
-      .child(h_flex().id("tab-scroll").flex_1().min_w(0).h_full().items_center().gap(3).overflow_x_scrollbar().track_scroll(this.scroll)
-        .on_size_change((_size, cx) => { if (active >= 0) { this.scroll.scroll_to_item(active); cx.notify(); } })
-        .children(shown.map(item)))
+      .child(c ? title() : div().flex_1())
       .child(button("tab-new", "+", () => openOverlay({ mod: "my-new-menu", kind: "popup", width: 250, height: 512 })))
       .when(w?.buttons, el => el.child(button("minimize", w.platform === "windows" ? svg("mods/my-tabs/win-min.svg").size(16) : "−", () => run("window.minimize")))
         .child(button("maximize", w.platform === "windows" ? svg(`mods/my-tabs/${w.maximized ? "win-restore" : "win-max"}.svg`).size(16) : "□", () => run("window.maximize")))

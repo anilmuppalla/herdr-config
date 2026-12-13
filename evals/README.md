@@ -31,3 +31,4 @@ Codex and Cursor each write it, so an eval can check that a script treats all th
 | `test_session_finder.py`, the review section of `three-agents.test.mjs` | Review findings on the shared session finder, the board, reopen and the reply viewer |
 | `threads.test.mjs` | "the side panel is just Active threads and Settled threads", T3Code's card "wrapped the metadata cleanly": the threads sidebar, its Settle, rail and review fixes |
 | `test_auto_settle.py` | Auto-settle stopped while Herdr was closed ("thats bad design"): `herdr-task settle` keeps T3Code's rules on herdr-core's labels |
+| `title-bar.test.mjs` | "the terminal focus can simply be 1 terminal, instead of all the terminals in the space as horizontally arranged": the top bar shows only the selected thread |
