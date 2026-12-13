@@ -38,7 +38,8 @@ export const props = () => world.props;
 export const checking = () => world.checking;
 export const home = () => world.home;
 export const appHome = () => world.appHome;
-export const theme = () => color;
+/** world.theme, when an eval sets one (to tell colors apart), else every color is grey. */
+export const theme = () => world.theme ?? color;
 export const settings = () => ({ zoom: 1, dark: true, font_family: "mono", ...(world.settings ?? {}) });
 export const layout = () => world.layout ?? { id: "root", type: "row", children: [] };
 export const layoutOptions = () => ({});

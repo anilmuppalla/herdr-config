@@ -2,7 +2,7 @@
 // its id, children and click handlers, so an eval can find a row by id and click it.
 
 class El {
-  constructor(text) { this.ids = []; this.kids = text == null ? [] : [String(text)]; this.handlers = {}; }
+  constructor(text) { this.ids = []; this.kids = text == null ? [] : [String(text)]; this.handlers = {}; this.calls = []; }
 }
 
 function element(text) {
@@ -12,6 +12,7 @@ function element(text) {
       if (name in target) return target[name];
       if (name === "then") return undefined;
       return (...args) => {
+        target.calls.push([name, ...args]);
         if (name === "id") target.ids.push(args[0]);
         else if (name === "child") target.kids.push(args[0]);
         else if (name === "children") target.kids.push(...(args[0] ?? []));

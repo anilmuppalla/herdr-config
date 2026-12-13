@@ -78,7 +78,6 @@ export default class Tabs extends View {
   init(_props, cx) {
     this.pressed = null;
     this.scroll = ScrollHandle.new();
-    this.headScroll = ScrollHandle.new();
     // my-tabs.new-tab (cmd-t): a terminal tab in the space's own folder. Plain tab.new starts
     // where the focused pane is, which may be an agent's worktree. Only the tab bar copy listens.
     if (checking() || props()?.part) return;
@@ -94,8 +93,9 @@ export default class Tabs extends View {
     });
   }
 
-  // The panel buttons at the top of the right sidebar: a row with labels when it is open,
-  // a column of icons when it is folded to a rail.
+  // The panel buttons at the top of the right sidebar, as icons with their names as tooltips:
+  // a row when it is open, a column when it is folded to a rail. A shown panel's button has
+  // the accent border and icon.
   renderHead() {
     const t = theme(), body = find(layout(), "panel-body");
     const open = Boolean(body && !body.hidden);
@@ -104,13 +104,14 @@ export default class Tabs extends View {
       const on = open && shown(root, id);
       // Hiding the last shown panel folds the panel; it comes back with that panel.
       const hide = () => list.some(p => p.id !== id && shown(root, p.id)) ? run("layout.hide", { id }) : closePanel();
-      return h_flex().id(`panel-${id}`).h(26).gap(5).flex_none().items_center().justify_center().rounded(6)
-        .when(open, el => el.px(8)).when(!open, el => el.w(28))
-        .text_size(12).bg(on ? t.selected : t.chrome).text_color(on ? t.foreground : t.muted)
+      // Open, the buttons shrink rather than run past a narrow panel's edge.
+      return h_flex().id(`panel-${id}`).h(26).items_center().justify_center().rounded(6)
+        .when(open, el => el.flex_1().min_w(0).max_w(30)).when(!open, el => el.w(28).flex_none())
+        .border(1).border_color(on ? t.accent : t.chrome).bg(on ? t.selected : t.chrome).text_color(on ? t.accent : t.muted)
         .hover(s => s.bg(t.hover)).tooltip(label)
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .on_click(() => on ? hide() : openPanel(id))
-        .child(svg(icon).size(14)).when(open, el => el.child(label));
+        .child(svg(icon).size(14));
     };
     // Like the left sidebar's button: folds the panel to its rail, or opens it with the panels
     // shown before (the first one if none of them has a button).
@@ -121,12 +122,8 @@ export default class Tabs extends View {
       .on_click(() => open ? closePanel() : openPanel(last))
       .child(svg("mods/my-tabs/panel.svg").size(15));
     const items = [toggle, ...list.map(item)];
-    // A narrow panel scrolls its buttons; the first shown one is kept in view on resize.
-    const active = open ? list.findIndex(p => shown(root, p.id)) : -1;
     return open
-      ? h_flex().id("panel-head-scroll").size_full().min_w(0).gap(3).items_center().bg(t.chrome)
-        .overflow_x_scrollbar().track_scroll(this.headScroll).children(items)
-        .on_size_change((_size, cx) => { if (active >= 0) { this.headScroll.scroll_to_item(active); cx.notify(); } })
+      ? h_flex().id("panel-head-bar").size_full().min_w(0).gap(3).items_center().bg(t.chrome).children(items)
       : v_flex().id("panel-rail-scroll").size_full().min_h(0).gap(4).items_center().bg(t.chrome)
         .overflow_y_scrollbar().children(items);
   }
