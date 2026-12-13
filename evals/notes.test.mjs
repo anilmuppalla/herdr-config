@@ -174,12 +174,21 @@ test("review: + leaves making the space's folder to Obsidian", async () => {
 
 // Codex review: Obsidian reads "Ideas.../Untitled" as a path with "../" and makes nothing.
 test("review: a space named with trailing dots gets a folder Obsidian accepts", async () => {
-  world.spaces[0].name = "Ideas...";
+  world.spaces[0].name = "Ideas.. .";
   world.files[MAP] = JSON.stringify({ s2: "general-code" });
   const { c, view } = await notes();
   click(view.render(c), "new-note", c);
   await settle(c);
   assert.deepEqual(newNoteLinks().map((l) => decodeURIComponent(l.split("file=")[1])), ["Ideas/Untitled"]);
+});
+
+// Codex review: macOS ignores case, so Obsidian may list ~/notes as ~/Notes.
+test("review: + finds the vault when Obsidian lists its folder in another case", async () => {
+  world.files[OBSIDIAN] = JSON.stringify({ vaults: { w1: { path: "/Work/notes" }, v1: { path: "/home/test/Notes" } } });
+  const { c, view } = await notes();
+  click(view.render(c), "new-note", c);
+  await settle(c);
+  assert.match(newNoteLinks()[0], /^obsidian:\/\/new\?vault=v1&/);
 });
 
 // Without Obsidian's vault list, the vault is asked for by its folder's name.

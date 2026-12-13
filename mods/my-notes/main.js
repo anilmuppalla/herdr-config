@@ -20,7 +20,7 @@ const baseName = (note) => note.split("/").pop();
 /** A folder name from a space name: no slashes, no leading or trailing dots (Obsidian reads
  *  "Ideas.../Untitled" as a path with "../" in it). */
 const cleanName = (raw) =>
-  String(raw ?? "").replace(/[/\\:]/g, "-").trim().replace(/^\.+|\.+$/g, "").trim();
+  String(raw ?? "").replace(/[/\\:]/g, "-").replace(/^[.\s]+|[.\s]+$/g, "");
 
 /** What Send to agent types: the note's path, which Claude Code, Codex and Cursor all read. */
 export const agentRef = (path) => (/\s/.test(path) ? `"${path}" ` : `${path} `);
@@ -28,11 +28,14 @@ export const agentRef = (path) => (/\s/.test(path) ? `"${path}" ` : `${path} `);
 // Saves, sets and restores the clipboard, images and files included (see clipboard.js).
 const clipboard = (...args) => exec("osascript", ["-l", "JavaScript", `${appHome()}/mods/my-notes/clipboard.js`, ...args]);
 
+// macOS file names ignore case and accent encoding.
+const same = (a, b) => String(a).normalize("NFD").toLowerCase() === String(b).normalize("NFD").toLowerCase();
+
 /** ~/notes's id in Obsidian's vault list (another vault may also be called "notes"), else its name. */
 async function vaultId() {
   const text = await readTextFile(`${home()}/Library/Application Support/obsidian/obsidian.json`).catch(() => null);
   try {
-    const found = Object.entries(JSON.parse(text).vaults).find(([, v]) => v.path === notesDir());
+    const found = Object.entries(JSON.parse(text).vaults).find(([, v]) => same(v.path, notesDir()));
     if (found) return found[0];
   } catch {}
   return notesDir().split("/").pop();
