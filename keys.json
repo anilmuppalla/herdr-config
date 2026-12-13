@@ -2,12 +2,6 @@
   "layout:my-layout": {
     "cmd-t": "my-tabs.new-tab"
   },
-  "mod:my-notes": {
-    "cmd-b": "my-notes.bold",
-    "cmd-i": "my-notes.italic",
-    "cmd-k": "my-notes.link",
-    "cmd-e": "my-notes.toggle-preview"
-  },
   "global": {
     "cmd-q": "app.quit",
     "cmd-h": "app.hide",

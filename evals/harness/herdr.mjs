@@ -84,7 +84,8 @@ export async function writeTextFile(path, text, expected) {
 export const knownAgents = async () => [];
 export const pickFolder = async () => null;
 export const pickFiles = async () => null;
-export const watchFolder = () => Object.assign(new Promise(() => {}), { cancel() {} });
+/** world.watchFolder(dir) may answer a watch (a promise of changed paths); else it never fires. */
+export const watchFolder = (dir) => Object.assign(world.watchFolder?.(dir) ?? new Promise(() => {}), { cancel() {} });
 /** Hands out world.commands one at a time, then waits forever. */
 export const nextCommand = () => (world.commands.length ? Promise.resolve(world.commands.shift()) : new Promise(() => {}));
 export const feedbackPreview = () => null;
