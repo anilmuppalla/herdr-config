@@ -15,6 +15,9 @@ import Tabs from "../mods/my-tabs/main.js";
 
 const DIR = "/home/test/notes";
 const MAP = `${DIR}/.spaces.json`;
+// Obsidian's vault list: another vault also named "notes" comes first.
+const OBSIDIAN = "/home/test/Library/Application Support/obsidian/obsidian.json";
+const VAULTS = JSON.stringify({ vaults: { w1: { path: "/Work/notes" }, v1: { path: DIR, open: true } } });
 const SPACES = [
   { id: "s1", name: "herdr-app-mods", active: true, folder: "/x", machine: null, tabs: [] },
   { id: "s2", name: "general-code", active: false, folder: "/y", machine: null, tabs: [] },
@@ -29,6 +32,7 @@ beforeEach(() => reset({
   spaces: structuredClone(SPACES),
   files: {
     [MAP]: JSON.stringify({ s1: "herdr-app-mods", s2: "general-code" }),
+    [OBSIDIAN]: VAULTS,
     [`${DIR}/herdr-app-mods/Plan.md`]: "plan\n",
     [`${DIR}/general-code/Bug.md`]: "bug\n",
     [`${DIR}/Hello.md`]: "hello\n",
@@ -111,7 +115,7 @@ test("new note: + opens Obsidian's new note in the space's folder without asking
   const { c, view } = await notes();
   click(view.render(c), "new-note", c);
   await settle(c);
-  assert.deepEqual(newNoteLinks(), [`obsidian://new?vault=notes&file=${encodeURIComponent("herdr-app-mods/Untitled")}`]);
+  assert.deepEqual(newNoteLinks(), [`obsidian://new?vault=v1&file=${encodeURIComponent("herdr-app-mods/Untitled")}`]);
   assert.ok(!byId(view.render(c), "cancel-name"), "no name field");
 });
 
@@ -123,8 +127,7 @@ test("new note: a space with no notes says so, and New note does the same as +",
   assert.match(text(ui), /No notes for empty yet/);
   click(ui, "first-note", c);
   await settle(c);
-  assert.deepEqual(newNoteLinks(), [`obsidian://new?vault=notes&file=${encodeURIComponent("empty/Untitled")}`]);
-  assert.ok(world.execs.some(([cmd, args]) => cmd === "mkdir" && args.at(-1) === `${DIR}/empty`), "its folder exists first");
+  assert.deepEqual(newNoteLinks(), [`obsidian://new?vault=v1&file=${encodeURIComponent("empty/Untitled")}`]);
 });
 
 test("new note: a space without a folder gets one, linked by its id; a rename keeps it", async () => {
@@ -155,6 +158,37 @@ test("new note: folder names macOS treats as one (Project/project, CAFÉ/Café) 
   click(view.render(c), "new-note", c);
   await settle(c);
   assert.deepEqual(newNoteLinks().map((l) => decodeURIComponent(l.split("file=")[1])), ["project 2/Untitled", "Cafe\u0301 2/Untitled"]);
+});
+
+// Codex review: a folder made on disk just before Obsidian looks makes Obsidian's own
+// "create folder" fail, and no note is made. Obsidian makes the folder itself.
+test("review: + leaves making the space's folder to Obsidian", async () => {
+  world.spaces.push({ id: "s3", name: "empty", active: false, folder: "/z", machine: null, tabs: [] });
+  activate("s3");
+  const { c, view } = await notes();
+  click(view.render(c), "new-note", c);
+  await settle(c);
+  assert.equal(newNoteLinks().length, 1);
+  assert.ok(!world.execs.some(([cmd, args]) => cmd === "mkdir" && args.at(-1) === `${DIR}/empty`));
+});
+
+// Codex review: Obsidian reads "Ideas.../Untitled" as a path with "../" and makes nothing.
+test("review: a space named with trailing dots gets a folder Obsidian accepts", async () => {
+  world.spaces[0].name = "Ideas...";
+  world.files[MAP] = JSON.stringify({ s2: "general-code" });
+  const { c, view } = await notes();
+  click(view.render(c), "new-note", c);
+  await settle(c);
+  assert.deepEqual(newNoteLinks().map((l) => decodeURIComponent(l.split("file=")[1])), ["Ideas/Untitled"]);
+});
+
+// Without Obsidian's vault list, the vault is asked for by its folder's name.
+test("review: with no Obsidian vault list, + names the vault by its folder", async () => {
+  delete world.files[OBSIDIAN];
+  const { c, view } = await notes();
+  click(view.render(c), "new-note", c);
+  await settle(c);
+  assert.match(newNoteLinks()[0], /^obsidian:\/\/new\?vault=notes&/);
 });
 
 // A fake macOS clipboard behind clipboard.js: save copies it aside, set replaces it, and

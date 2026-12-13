@@ -17,15 +17,26 @@ const activeSpace = () => spaces().find((s) => s.active) ?? null;
 /** A note is named by its path under ~/notes without ".md": "Hello" or "<space folder>/Plan". */
 const baseName = (note) => note.split("/").pop();
 
-/** A folder name from a space name: no slashes or leading dots. */
+/** A folder name from a space name: no slashes, no leading or trailing dots (Obsidian reads
+ *  "Ideas.../Untitled" as a path with "../" in it). */
 const cleanName = (raw) =>
-  String(raw ?? "").replace(/\.md$/i, "").replace(/[/\\:]/g, "-").replace(/^\.+/, "").trim();
+  String(raw ?? "").replace(/[/\\:]/g, "-").trim().replace(/^\.+|\.+$/g, "").trim();
 
 /** What Send to agent types: the note's path, which Claude Code, Codex and Cursor all read. */
 export const agentRef = (path) => (/\s/.test(path) ? `"${path}" ` : `${path} `);
 
 // Saves, sets and restores the clipboard, images and files included (see clipboard.js).
 const clipboard = (...args) => exec("osascript", ["-l", "JavaScript", `${appHome()}/mods/my-notes/clipboard.js`, ...args]);
+
+/** ~/notes's id in Obsidian's vault list (another vault may also be called "notes"), else its name. */
+async function vaultId() {
+  const text = await readTextFile(`${home()}/Library/Application Support/obsidian/obsidian.json`).catch(() => null);
+  try {
+    const found = Object.entries(JSON.parse(text).vaults).find(([, v]) => v.path === notesDir());
+    if (found) return found[0];
+  } catch {}
+  return notesDir().split("/").pop();
+}
 
 const openInObsidian = (note) => exec("open", [`obsidian://open?path=${encodeURIComponent(notePath(note))}`]).catch(() => {});
 
@@ -105,11 +116,11 @@ export default class Notes extends View {
   }
 
   /** Obsidian's new note in the space's folder: it picks the name (Untitled, Untitled 1, ...)
-   *  and the person renames it there. The list follows through the folder watch. */
+   *  and the person renames it there. Obsidian makes the folder too (one made here just before
+   *  could fail its own). The list follows through the folder watch. */
   async newNote() {
     const folder = await this.folderFor(activeSpace(), true);
-    await exec("mkdir", ["-p", folder ? `${notesDir()}/${folder}` : notesDir()]).catch(() => {});
-    const vault = encodeURIComponent(notesDir().split("/").pop());
+    const vault = encodeURIComponent(await vaultId());
     const file = encodeURIComponent(folder ? `${folder}/Untitled` : "Untitled");
     await exec("open", [`obsidian://new?vault=${vault}&file=${file}`]).catch(() => {});
   }
