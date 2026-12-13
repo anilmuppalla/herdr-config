@@ -41,10 +41,12 @@ export default class Notes extends View {
       await exec("mkdir", ["-p", notesDir()]).catch(() => {});
       await this.refresh();
       cx.notify();
-      // Notes made, renamed or removed in Obsidian show up here.
+      // Notes made, renamed or removed in Obsidian show up here. A failed watch (Herdr's
+      // limit, say) is tried again later.
       for (;;) {
         this.watch = watchFolder(notesDir());
-        const changed = await this.watch;
+        const changed = await this.watch.catch(() => null);
+        if (!changed) { await cx.sleep(10000); await this.refresh(); cx.notify(); continue; }
         if (!changed.length || changed.every((p) => p.includes("/.obsidian/"))) continue;
         await this.refresh();
         cx.notify();
@@ -62,9 +64,10 @@ export default class Notes extends View {
     await this.list();
   }
 
+  /** Every note under ~/notes, in any folder but hidden ones (.obsidian), newest first. */
   async list() {
-    const r = await exec("sh", ["-c", 'cd "$1" 2>/dev/null && ls -1t -- *.md */*.md 2>/dev/null', "ls", notesDir()]).catch(() => null);
-    this.notes = (r?.stdout ?? "").split("\n").filter((f) => f.endsWith(".md") && !f.startsWith(".")).map((f) => f.slice(0, -3));
+    const r = await exec("sh", ["-c", `cd "$1" 2>/dev/null && find . -type f -name '*.md' -not -path '*/.*' -exec ls -1t {} +`, "ls", notesDir()]).catch(() => null);
+    this.notes = (r?.stdout ?? "").split("\n").filter((f) => f.endsWith(".md")).map((f) => f.replace(/^\.\//, "").slice(0, -3));
   }
 
   async loadMap() {
@@ -109,11 +112,14 @@ export default class Notes extends View {
     this.naming = null;
     if (!name) return cx.notify();
     const folder = await this.folderFor(activeSpace(), true);
-    const note = folder ? `${folder}/${name}` : name;
-    if (!this.notes.includes(note)) {
+    // macOS file names ignore case, so "plan" is the existing "Plan".
+    const wanted = folder ? `${folder}/${name}` : name, same = (n) => n.normalize("NFD").toLowerCase() === wanted.normalize("NFD").toLowerCase();
+    let note = this.notes.find(same);
+    if (!note) {
       await exec("mkdir", ["-p", folder ? `${notesDir()}/${folder}` : notesDir()]).catch(() => {});
-      await writeTextFile(notePath(note), `# ${name}\n\n`, null).catch(() => {});
-      this.notes.unshift(note);
+      await writeTextFile(notePath(wanted), `# ${name}\n\n`, null).catch(() => {});
+      await this.list();
+      note = this.notes.find(same) ?? wanted;
     }
     cx.notify();
     await openInObsidian(note);

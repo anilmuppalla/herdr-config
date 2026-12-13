@@ -21,9 +21,9 @@ const SPACES = [
 ];
 const activate = (id) => world.spaces.forEach((s) => { s.active = s.id === id; });
 
-// What listing ~/notes prints: notes at the top and in space folders, newest first.
+// What listing ~/notes prints: every note in any folder (but hidden ones), newest first.
 const listing = () => Object.keys(world.files).filter((p) => p.startsWith(`${DIR}/`) && p.endsWith(".md"))
-  .map((p) => p.slice(DIR.length + 1)).filter((p) => p.split("/").length <= 2 && !p.startsWith(".")).join("\n") + "\n";
+  .map((p) => p.slice(DIR.length + 1)).filter((p) => !p.split("/").some((part) => part.startsWith("."))).map((p) => `./${p}`).join("\n") + "\n";
 
 beforeEach(() => reset({
   spaces: structuredClone(SPACES),
@@ -218,4 +218,34 @@ test("send: with no agent focused and several in the space, asks which one", asy
   await settle(c);
   assert.deepEqual(pasted(), []);
   assert.equal(world.notes.length, 1);
+});
+
+// Codex review of the file browser, 2026-12-12.
+test("review: notes in subfolders made in Obsidian are listed under their space", async () => {
+  world.files[`${DIR}/herdr-app-mods/Meetings/Dec 12.md`] = "x\n";
+  world.files[`${DIR}/.obsidian/templates/T.md`] = "x\n";
+  const { c, view } = await notes();
+  const ui = view.render(c);
+  assert.ok(byId(ui, "note-herdr-app-mods/Meetings/Dec 12"));
+  assert.ok(text(ui).indexOf("Dec 12") < text(ui).indexOf("Other notes"));
+  assert.ok(!byId(ui, "note-.obsidian/templates/T"), "Obsidian's own folder stays out");
+});
+
+test("review: a new note whose name differs only in case opens the existing note", async () => {
+  const { c, view } = await notes();
+  await view.create("plan", c);
+  assert.ok(!world.files[`${DIR}/herdr-app-mods/plan.md`]);
+  assert.equal(view.notes.filter((n) => n.toLowerCase() === "herdr-app-mods/plan").length, 1);
+  assert.deepEqual(obsidianOpens(), [`obsidian://open?path=${DIR}/herdr-app-mods/Plan.md`]);
+});
+
+test("review: the list keeps following Obsidian after a folder watch fails", async () => {
+  let calls = 0, fire;
+  world.watchFolder = () => (++calls === 1 ? Promise.reject(new Error("too many watches")) : new Promise((r) => { fire = r; }));
+  const { c, view } = await notes();
+  assert.equal(calls, 2, "watches again after a failure");
+  world.files[`${DIR}/herdr-app-mods/Later.md`] = "x\n";
+  fire([`${DIR}/herdr-app-mods/Later.md`]);
+  await settle(c);
+  assert.ok(byId(view.render(c), "note-herdr-app-mods/Later"));
 });
