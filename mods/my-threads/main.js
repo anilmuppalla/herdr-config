@@ -1,14 +1,16 @@
-// The left sidebar as T3Code draws it: every tab is a thread, listed as a card under Active or
-// Settled. A card shows its space, how long since it changed, Settle (Herdr's tab.settle), its
-// title, its machine and its agent with a status dot. Folded to a rail, the sidebar shows one
-// agent icon per active thread.
+// The left sidebar as T3Code draws it: every tab is a thread. Active threads are cards that show
+// their space, how long since they changed, Settle (Herdr's tab.settle), their title, machine and
+// agent with a status dot. Settled threads are one-line rows in a section at the bottom; showing
+// one brings it back. Every size follows the UI text size. Folded to a rail, the sidebar shows
+// one agent icon per active thread.
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { spaces, panes, agents, terminals, setAgentOrder, run, exec, theme, shared, setShared, layout, window, checking } from "herdr";
+import { spaces, panes, agents, terminals, setAgentOrder, run, exec, theme, shared, setShared, settings, layout, window, checking } from "herdr";
 
 const CHROME = "mods/workspace-chrome";
 const ICONS = "mods/my-threads";
 const FOLD_KEY = "threads.settled.folded";
+const SETTLED_SHOWN = 10;
 
 function find(node, id) {
   if (!node || typeof node !== "object") return null;
@@ -16,7 +18,8 @@ function find(node, id) {
   for (const c of node.children ?? []) { const f = find(c, id); if (f) return f; }
   return null;
 }
-const narrow = () => (find(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
+const sidebarPx = () => find(layout(), "sidebar")?.size?.px ?? Infinity;
+const narrow = () => sidebarPx() < 160;
 
 // From the rail back to the width it had (the brand block hides its own toggle on a macOS rail).
 function widenSidebar() {
@@ -97,6 +100,7 @@ const LOUD = new Set(["working", "blocked", "done"]);
 export default class Threads extends View {
   init(_props, cx) {
     this.folded = localStorage.getItem(FOLD_KEY) === "1";
+    this.showAll = false;
     this.computer = "This computer";
     this.order = "";
     this.publishOrder = setAgentOrder;
@@ -152,44 +156,56 @@ export default class Threads extends View {
     const pic = p?.icon
       ? (p.tint ? svg(p.icon).size(size).flex_none().text_color(t.foreground) : image(p.icon).w(size).h(size).flex_none())
       : svg(`${CHROME}/terminal.svg`).size(size).flex_none().text_color(t.muted);
-    return h_flex().id(`thread-${x.id}-agent`).flex_none().gap(5).items_center().child(pic)
-      .when(LOUD.has(status), (el) => el.child(div().size(6).rounded(3).flex_none().bg(t[status])));
+    return h_flex().id(`thread-${x.id}-agent`).flex_none().gap(size * 0.3).items_center().child(pic)
+      .when(LOUD.has(status), (el) => el.child(div().size(size * 0.375).rounded(size).flex_none().bg(t[status])));
   }
 
-  card(t, x) {
+  show(x) {
+    run("space.select", { id: x.space.id });
+    run("tab.select", { id: x.id }); // showing a settled tab also unsettles it
+  }
+
+  mark(t, x, px, dim) {
+    return div().size(px).flex_none().rounded(px / 4).bg(dim ? t.raised : spaceFill(t, x.space.id)).flex().items_center().justify_center()
+      .text_size(px * 0.45).font_bold().text_color(dim ? t.dim : "#ffffff").child(initials(x.space.name));
+  }
+
+  // An active thread: three lines that truncate, as T3Code draws them.
+  card(t, x, S) {
     const { tab, space } = x;
-    const when = tab.settled ? tab.settled_at : tab.changed_at;
     const tip = [space.name, x.machine, x.lead.branch ?? space.branch, x.lead.program?.name].filter(Boolean).join(" · ");
-    const settleBtn = h_flex().id(`thread-${x.id}-settle`).flex_none().gap(4).px(6).h(22).items_center().rounded(5)
+    const settleBtn = h_flex().id(`thread-${x.id}-settle`).flex_none().gap(S(3)).px(S(5)).h(S(20)).items_center().rounded(S(5))
       .text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
-      .on_click((_e, cx) => { cx.stop_propagation(); run(tab.settled ? "tab.unsettle" : "tab.settle", { id: tab.id }); })
-      .child(svg(tab.settled ? `${ICONS}/undo.svg` : `${CHROME}/check.svg`).size(14).flex_none())
-      .child(tab.settled ? "Unsettle" : "Settle");
-    return v_flex().id(`thread-${x.id}`).flex_none().gap(6).px(12).py(10).rounded(10)
+      .on_click((_e, cx) => { cx.stop_propagation(); run("tab.settle", { id: tab.id }); })
+      .child(svg(`${CHROME}/check.svg`).size(S(12)).flex_none())
+      // In a narrow sidebar the word goes and the tooltip says it, so the button stays on the card.
+      .when(sidebarPx() >= S(260), (el) => el.child("Settle")).when(sidebarPx() < S(260), (el) => el.tooltip("Settle"));
+    return v_flex().id(`thread-${x.id}`).flex_none().gap(S(4)).px(S(10)).py(S(8)).rounded(S(8))
       .bg(x.selected ? t.selected : t.surface).border(1).border_color(x.selected ? t.border : "#00000000")
       .cursor_pointer().when(!x.selected, (el) => el.hover((s) => s.bg(t.hover))).tooltip(tip)
-      .on_click(() => { run("space.select", { id: space.id }); run("tab.select", { id: tab.id }); })
-      .child(h_flex().min_w(0).gap(8).items_center()
-        .child(div().size(20).flex_none().rounded(5).bg(spaceFill(t, space.id)).flex().items_center().justify_center()
-          .text_size(9).font_bold().text_color("#ffffff").child(initials(space.name)))
-        .child(div().id(`thread-${x.id}-space`).flex_1().min_w(0).truncate().text_size(14).text_color(t.muted).child(space.name))
-        .child(h_flex().flex_none().gap(5).items_center().text_size(13).text_color(t.muted)
-          .child(svg(`${CHROME}/clock.svg`).size(15).flex_none())
-          .when(when != null, (el) => el.child(age(when))))
+      .on_click(() => this.show(x))
+      .child(h_flex().min_w(0).gap(S(7)).items_center().text_size(S(12)).text_color(t.muted)
+        .child(this.mark(t, x, S(16), false))
+        .child(div().id(`thread-${x.id}-space`).flex_1().min_w(0).truncate().text_size(S(12)).child(space.name))
+        .child(h_flex().flex_none().gap(S(4)).items_center()
+          .child(svg(`${CHROME}/clock.svg`).size(S(12)).flex_none())
+          .when(tab.changed_at != null, (el) => el.child(age(tab.changed_at))))
         .child(settleBtn))
-      .child(div().id(`thread-${x.id}-title`).min_w(0).truncate().text_size(16).text_color(t.foreground).child(x.title))
-      .child(h_flex().min_w(0).gap(8).items_center()
-        .child(svg(space.machine ? `${CHROME}/server.svg` : `${ICONS}/laptop.svg`).size(16).flex_none().text_color(t.muted))
-        .child(div().id(`thread-${x.id}-machine`).flex_1().min_w(0).truncate().text_size(14).text_color(t.muted).child(x.machine))
-        .child(this.agentIcon(t, x, 16)));
+      .child(div().id(`thread-${x.id}-title`).min_w(0).truncate().text_size(S(14)).text_color(t.foreground).child(x.title))
+      .child(h_flex().min_w(0).gap(S(7)).items_center()
+        .child(svg(space.machine ? `${CHROME}/server.svg` : `${ICONS}/laptop.svg`).size(S(13)).flex_none().text_color(t.muted))
+        .child(div().id(`thread-${x.id}-machine`).flex_1().min_w(0).truncate().text_size(S(12)).text_color(t.muted).child(x.machine))
+        .child(this.agentIcon(t, x, S(14))));
   }
 
-  header(t, id, label, count, fold) {
-    return h_flex().id(id).flex_none().h(28).px(8).gap(6).items_center().text_size(12).font_semibold().text_color(t.muted)
-      .when(fold != null, (el) => el.cursor_pointer().hover((s) => s.text_color(t.foreground))
-        .on_click((_e, cx) => { this.folded = !this.folded; localStorage.setItem(FOLD_KEY, this.folded ? "1" : "0"); cx.notify(); })
-        .child(svg(`${CHROME}/chevron-${fold ? "right" : "down"}.svg`).size(11).flex_none()))
-      .child(label).child(div().font_medium().text_color(t.dim).child(String(count)));
+  // A settled thread: one line, its space's mark dimmed, its title and how long it has been settled.
+  row(t, x, S) {
+    return h_flex().id(`thread-${x.id}`).flex_none().h(S(30)).px(S(10)).gap(S(8)).items_center().rounded(S(6))
+      .cursor_pointer().hover((s) => s.bg(t.hover)).tooltip(`${x.space.name} · ${x.machine}`)
+      .on_click(() => this.show(x))
+      .child(this.mark(t, x, S(16), true))
+      .child(div().id(`thread-${x.id}-title`).flex_1().min_w(0).truncate().text_size(S(13)).text_color(t.muted).child(x.title))
+      .when(x.tab.settled_at != null, (el) => el.child(div().flex_none().text_size(S(12)).text_color(t.dim).child(age(x.tab.settled_at))));
   }
 
   rail(t, list) {
@@ -198,26 +214,45 @@ export default class Threads extends View {
         .children(list.map((x) => div().id(`thread-${x.id}`).size(32).flex_none().rounded(8).flex().items_center().justify_center()
           .when(x.selected, (el) => el.bg(t.selected)).when(!x.selected, (el) => el.hover((s) => s.bg(t.hover)))
           .tooltip(`${x.title} · ${x.space.name}`).cursor_pointer()
-          .on_click(() => { run("space.select", { id: x.space.id }); run("tab.select", { id: x.id }); })
+          .on_click(() => this.show(x))
           .child(this.agentIcon(t, x, 16)))))
       .child(h_flex().flex_none().h(28).items_center().justify_center()
         .child(div().id("sidebar-widen").text_size(13).text_color(t.dim).cursor_pointer().hover((s) => s.text_color(t.foreground))
           .tooltip("Open sidebar").on_click(widenSidebar).child("»")));
   }
 
+  // Settled sits at the bottom, as in T3Code: a header with its count, then the newest few.
+  settledSection(t, settled, S) {
+    const shown = this.showAll ? settled : settled.slice(0, SETTLED_SHOWN);
+    const more = settled.length - shown.length;
+    return v_flex().id("settled").flex_none().max_h("45%").border_t(1).border_color(t.border).px(S(8)).pt(S(4)).pb(S(8))
+      .child(h_flex().id("settled-head").flex_none().h(S(30)).px(S(10)).gap(S(6)).items_center().text_size(S(12)).font_semibold()
+        .text_color(t.muted).cursor_pointer().hover((s) => s.text_color(t.foreground))
+        .on_click((_e, cx) => { this.folded = !this.folded; localStorage.setItem(FOLD_KEY, this.folded ? "1" : "0"); cx.notify(); })
+        .child(div().flex_1().child("Settled"))
+        .child(div().font_medium().text_color(t.dim).child(String(settled.length)))
+        .child(svg(`${CHROME}/chevron-${this.folded ? "right" : "down"}.svg`).size(S(11)).flex_none()))
+      .when(!this.folded, (el) => el.child(v_flex().id("settled-list").flex_shrink(1).min_h(0).overflow_y_scrollbar()
+        .children(shown.map((x) => this.row(t, x, S)))
+        .when(more > 0, (el) => el.child(h_flex().id("settled-more").flex_none().h(S(30)).px(S(10)).gap(S(8)).items_center().rounded(S(6))
+          .text_size(S(12)).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .on_click((_e, cx) => { this.showAll = true; cx.notify(); })
+          .child(svg(`${CHROME}/chevron-down.svg`).size(S(11)).flex_none()).child(`Show ${more} more`)))));
+  }
+
   render(_cx) {
     const t = theme();
+    // Every size follows the UI text size; 13 is the default, where the card matches T3Code.
+    const k = (Number(settings().ui_font_size) || 13) / 13, S = (px) => px * k;
     assignColors(spaces());
     const { active, settled } = this.threads();
     this.syncOrder([...active, ...settled]);
     if (narrow()) return this.rail(t, active);
     return v_flex().id("threads").size_full().min_h(0).bg(t.chrome)
-      .child(v_flex().id("threads-scroll").flex_1().min_h(0).px(8).pt(4).pb(12).gap(6).overflow_y_scrollbar()
-        .child(this.header(t, "active-head", "Active", active.length, null))
-        .children(active.map((x) => this.card(t, x)))
-        .when(settled.length > 0, (el) => el
-          .child(div().h(4).flex_none())
-          .child(this.header(t, "settled-head", "Settled", settled.length, this.folded))
-          .when(!this.folded, (el) => el.children(settled.map((x) => this.card(t, x))))));
+      .child(v_flex().id("threads-scroll").flex_1().min_h(0).px(S(8)).pt(S(4)).pb(S(8)).gap(S(4)).overflow_y_scrollbar()
+        .child(h_flex().id("active-head").flex_none().h(S(26)).px(S(8)).gap(S(6)).items_center().text_size(S(12)).font_semibold().text_color(t.muted)
+          .child("Active").child(div().font_medium().text_color(t.dim).child(String(active.length))))
+        .children(active.map((x) => this.card(t, x, S))))
+      .child(this.settledSection(t, settled, S));
   }
 }

@@ -94,12 +94,34 @@ test("clicking a card shows its space and tab", async () => {
   assert.deepEqual(world.runs, [["space.select", { id: "s3" }], ["tab.select", { id: "t4" }]]);
 });
 
-test("Settle and Unsettle act on that tab only", async () => {
+test("Settle acts on that tab only; a settled row shows its tab, which brings it back", async () => {
   const { el, c } = await sidebar();
   click(el, "thread-t2-settle", c);
-  click(el, "thread-t3-settle", c);
-  assert.deepEqual(world.runs, [["tab.settle", { id: "t2" }], ["tab.unsettle", { id: "t3" }]]);
-  assert.match(text(byId(el, "thread-t3-settle")), /Unsettle/);
+  assert.deepEqual(world.runs, [["tab.settle", { id: "t2" }]]);
+  click(el, "thread-t3", c);
+  assert.deepEqual(world.runs.slice(1), [["space.select", { id: "s2" }], ["tab.select", { id: "t3" }]]);
+});
+
+// Feedback 2026-12-12: "and also a Settled section at the bottom" (T3Code's sidebar).
+// Passing: Settled is outside the Active list's scroll, below it, shown even when empty; its
+// rows are one line (mark, title, age); past 10 rows a "Show N more" row shows the rest.
+test("Settled sits at the bottom, one line a thread, the newest ten first", async () => {
+  for (let i = 0; i < 12; i++) {
+    world.spaces[1].tabs.push(tab(`x${i}`, { settled: true, settled_at: NOW - (i + 1) * 3600000 }));
+    world.panes.push({ pane: `px${i}`, terminal: `ax${i}`, tab: `x${i}`, title: `Old thread ${i}`, name: null, cwd: "/y", branch: "fix", status: null, program: zsh, focused: false });
+  }
+  const { view, el, c } = await sidebar();
+  const root = byId(el, "threads");
+  assert.deepEqual(root.kids.map((k) => k.ids[0]), ["threads-scroll", "settled"], "Active scrolls, Settled below it");
+  assert.ok(!byId(byId(el, "threads-scroll"), "thread-t3"), "settled threads are not in the Active list");
+  assert.equal(walk(byId(el, "settled-list")).flatMap((e) => e.ids).filter((id) => /^thread-[^-]+$/.test(id)).length, 10);
+  assert.match(text(byId(el, "settled-more")), /Show 3 more/);
+  assert.ok(!byId(el, "thread-t3-machine"), "a settled row is one line");
+  click(el, "settled-more", c);
+  assert.ok(byId(view.render(c), "thread-x11"), "all of them once asked");
+  world.spaces = []; world.panes = [];
+  const empty = new Threads(); empty.init({}, c);
+  assert.match(text(byId(empty.render(c), "settled-head")), /Settled\s+0/, "shown when empty");
 });
 
 test("Settled folds and stays folded", async () => {
@@ -166,4 +188,32 @@ test("a space without a color gets one no other space has", async () => {
   await sidebar();
   const c = world.shared["space.colors"];
   assert.ok(c.s3 && !["ansi6", "ansi3"].includes(c.s3), JSON.stringify(c));
+});
+
+// Feedback 2026-12-12: "I think the font can be smaller, like in T3", "the default needs to be
+// proportional". Passing: at the default UI text size (13) a title is 14 and the space and
+// machine lines 12, as in T3Code; a bigger UI text size scales every one of them alike.
+const size = (el, id) => byId(el, id).calls.find(([n]) => n === "text_size")?.[1];
+test("card text follows the UI text size, T3's sizes at the default", async () => {
+  let { el } = await sidebar();
+  assert.equal(size(el, "thread-t1-title"), 14);
+  assert.equal(size(el, "thread-t1-space"), 12);
+  assert.equal(size(el, "thread-t1-machine"), 12);
+  world1();
+  world.settings = { ui_font_size: 16 };
+  ({ el } = await sidebar());
+  const k = 16 / 13;
+  assert.ok(Math.abs(size(el, "thread-t1-title") - 14 * k) < 0.01, String(size(el, "thread-t1-title")));
+  assert.ok(Math.abs(size(el, "thread-t1-machine") - 12 * k) < 0.01, String(size(el, "thread-t1-machine")));
+});
+
+// Review 2026-12-12 (Codex): Settled could take the whole sidebar, and in a narrow sidebar with a
+// big UI text size Settle ran past the card's edge.
+test("Settled never takes more than about half the sidebar; a narrow card keeps Settle as an icon", async () => {
+  world.layout = { id: "root", type: "row", children: [{ id: "sidebar", type: "column", size: { px: 200 }, children: [] }] };
+  const { el } = await sidebar();
+  assert.ok(byId(el, "settled").calls.some(([n, v]) => n === "max_h" && v === "45%"));
+  const btn = byId(el, "thread-t2-settle");
+  assert.ok(!text(btn).includes("Settle"), "no word");
+  assert.ok(btn.calls.some(([n, v]) => n === "tooltip" && v === "Settle"), "tooltip");
 });
