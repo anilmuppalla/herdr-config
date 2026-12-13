@@ -157,7 +157,7 @@ export default class Tabs extends View {
       const program = lead?.program;
       const autoNamed = !c.named || c.name === program?.name || c.name === "Cursor";
       const name = autoNamed ? sessionName(lead, titles) ?? c.name : c.name;
-      return h_flex().id("title").flex_1().min_w(0).h(29).gap(7).items_center().text_size(12.8).text_color(t.foreground)
+      return h_flex().id("title").flex_initial().min_w(0).h(29).gap(7).items_center().text_size(12.8).text_color(t.foreground)
         .on_mouse_down("left", (e, cx) => { if (e.click_count === 2) { cx.stop_propagation(); run("tab.rename", { id: c.id }); } })
         .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "my-menu", kind: "popup", width: 220, props: { tab: "tab", target: { id: c.id, space: space.id } } }); })
         .when(Boolean(program?.icon), el => el.child(program.tint ? svg(program.icon).size(14).text_color(t.muted) : image(program.icon).size(14)))
@@ -173,8 +173,10 @@ export default class Tabs extends View {
       ? Math.max(10, (root.traffic_lights[0] + 64) / settings().zoom - (sidebar?.hidden ? 0 : sidebar?.size?.px ?? 0))
       : 10;
     return h_flex().size_full().min_w(0).px(10).pl(lightsPadding).gap(3).items_center().bg(t.chrome).border_b(1).border_color(t.border)
-      .child(c ? title() : div().flex_1())
+      // + follows the title, as in Chrome; the free space (window drag) is after it.
+      .when(Boolean(c), el => el.child(title()))
       .child(button("tab-new", "+", () => openOverlay({ mod: "my-new-menu", kind: "popup", width: 250, height: 512 })))
+      .child(div().flex_1())
       .when(w?.buttons, el => el.child(button("minimize", w.platform === "windows" ? svg("mods/my-tabs/win-min.svg").size(16) : "−", () => run("window.minimize")))
         .child(button("maximize", w.platform === "windows" ? svg(`mods/my-tabs/${w.maximized ? "win-restore" : "win-max"}.svg`).size(16) : "□", () => run("window.maximize")))
         .child(button("close-window", w.platform === "windows" ? svg("mods/my-tabs/win-close.svg").size(16) : svg("mods/pane/close.svg").size(13), () => run("window.close"))));

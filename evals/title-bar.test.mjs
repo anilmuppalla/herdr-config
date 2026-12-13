@@ -52,3 +52,16 @@ test("the title keeps the thread's status and close, and + still opens the new m
   click(el, "tab-new", c);
   assert.ok(world.overlays.some((o) => o.mod === "my-new-menu"));
 });
+
+// Feedback 2026-12-12: "the plus can be closer to the tab - like chrome tabs". The title
+// stretched across the bar and pushed + to the far right.
+// Passing: the title takes only its own width, + comes right after it, and the bar's free
+// space sits after +.
+test("+ sits right after the title, as in Chrome", () => {
+  const { el } = bar();
+  const row = walk(el).find((e) => e.kids.includes(byId(el, "title")));
+  const at = row.kids.indexOf(byId(el, "title"));
+  assert.equal(row.kids[at + 1], byId(el, "tab-new"), "+ is not next to the title");
+  assert.ok(!byId(el, "title").calls.some(([n]) => n === "flex_1"), "the title stretches");
+  assert.ok(row.kids.slice(at + 2).some((k) => k?.calls?.some(([n]) => n === "flex_1")), "no space after +");
+});
