@@ -1,0 +1,169 @@
+// Feedback 2026-12-12: "this is what T3Code does - the side panel is just Active threads and
+// Settled threads", "with this UI wrapped the metadata cleanly" (a screenshot of a T3Code thread
+// card). Anil picked the preview with the age by the clock and the agent icon with its status.
+// Passing: the left sidebar (my-threads) lists every tab with a terminal as a card, under Active
+// or Settled. A card shows its space's mark and name, the age and Settle (Unsettle when
+// settled), the title, the machine and the agent's icon with a status dot, each on one line that
+// truncates. Active is newest first. Clicking a card shows its space and tab; Settle and Unsettle
+// run tab.settle and tab.unsettle for that tab only; Settled folds. Agent keys follow the cards.
+import { test, beforeEach } from "node:test";
+import assert from "node:assert/strict";
+import { reset, world, cx, settle } from "herdr";
+import { byId, text, walk, click } from "gpui-kit";
+import Threads, { initials } from "../mods/my-threads/main.js";
+
+const NOW = Date.now();
+const claude = { key: "claude", name: "Claude Code", icon: "icons/claude.svg", tint: false, agent: true, shell: false };
+const codex = { key: "codex", name: "Codex", icon: "icons/codex.svg", tint: false, agent: true, shell: false };
+const zsh = { key: "shell", name: "zsh", icon: null, tint: false, agent: false, shell: true };
+const tab = (id, o = {}) => ({ id, index: 1, name: "1", named: false, active: false, status: null, panes: 1, zoomed: false, settled: false, settled_at: null, changed_at: null, working_since: null, ...o });
+
+function world1() {
+  reset({
+    spaces: [
+      { id: "s1", index: 1, name: "Anil's Suno Success", named: true, folder: "/x", machine: null, branch: "main", active: true, status: "idle", tabs: [
+        tab("t1", { active: true, changed_at: NOW - 4 * 60000 }),
+        tab("home", { name: "Home", named: true, settled: true, settled_at: NOW }),
+      ] },
+      { id: "s2", index: 2, name: "general-mobile-apps", named: false, folder: "/y", machine: null, branch: "fix", active: false, status: "working", tabs: [
+        tab("t2", { status: "working", changed_at: NOW - 1000 }),
+        tab("t3", { name: "zsh", settled: true, settled_at: NOW - 86400000 * 2 }),
+      ] },
+      { id: "s3", index: 3, name: "glockenspiel", named: false, folder: "/z", machine: "devbox", branch: "main", active: false, status: "blocked", tabs: [
+        tab("t4", { status: "blocked", changed_at: NOW - 12 * 60000 }),
+      ] },
+    ],
+    panes: [
+      { pane: "p1", terminal: "a1", tab: "t1", title: "✳ Thread Context Unknown", name: null, cwd: "/x", branch: "main", status: "idle", program: claude, focused: true },
+      { pane: "ph", terminal: null, mod: "my-space-home", tab: "home", title: "Home", name: null, program: zsh, focused: false },
+      { pane: "p2", terminal: "a2", tab: "t2", title: "Fix the share sheet crash on iOS 18 when a clip has no cover art", name: null, cwd: "/y", branch: "fix", status: "working", program: codex, focused: false },
+      { pane: "p3", terminal: "a3", tab: "t3", title: "~/Code", name: null, cwd: "/y", branch: "fix", status: null, program: zsh, focused: false },
+      { pane: "p4", terminal: "devbox/a4", tab: "t4", title: "OPE-54 planner retries", name: null, cwd: "/z", branch: "main", status: "blocked", program: claude, focused: false },
+    ],
+    agents: [
+      { address: "a1", pane: "p1", space: "s1", tab: "t1", status: "idle", program: claude, title: "Thread Context Unknown" },
+      { address: "a2", pane: "p2", space: "s2", tab: "t2", status: "working", program: codex, title: "Fix" },
+      { address: "devbox/a4", pane: "p4", space: "s3", tab: "t4", status: "blocked", program: claude, title: "OPE-54" },
+    ],
+    theme: new Proxy({}, { get: (_, k) => `theme:${String(k)}` }),
+    exec: (cmd) => (cmd === "scutil" ? { code: 0, stdout: "Anil’s MacBook Pro\n", stderr: "" } : null),
+  });
+}
+
+beforeEach(world1);
+
+async function sidebar() {
+  const c = cx(), view = new Threads();
+  view.init({}, c);
+  await settle(c);
+  return { view, c, el: view.render(c) };
+}
+const cardIds = (el) => walk(el).flatMap((e) => e.ids).filter((id) => /^thread-[^-]+$/.test(id));
+
+test("Active and Settled lists hold every tab with a terminal; mod-only tabs are left out", async () => {
+  const { el } = await sidebar();
+  assert.match(text(byId(el, "active-head")), /Active\s+3/);
+  assert.match(text(byId(el, "settled-head")), /Settled\s+1/);
+  assert.deepEqual(cardIds(el), ["thread-t2", "thread-t1", "thread-t4", "thread-t3"], "Active newest first, then Settled");
+  assert.ok(!byId(el, "thread-home"), "a Home tab with only a mod pane is not a thread");
+});
+
+test("a card shows space, age, Settle, title, machine and agent, each line truncating", async () => {
+  const { el } = await sidebar();
+  const card = byId(el, "thread-t1");
+  const words = text(card);
+  for (const w of ["AS", "Anil's Suno Success", "4m", "Settle", "Thread Context Unknown", "Anil’s MacBook Pro"])
+    assert.ok(words.includes(w), `${w} missing from: ${words}`);
+  assert.ok(!words.includes("✳"), "the agent's status glyph is dropped from the title");
+  for (const id of ["thread-t1-space", "thread-t1-title", "thread-t1-machine"])
+    assert.ok(byId(card, id).calls.some(([n]) => n === "truncate"), `${id} truncates`);
+  assert.ok(text(byId(el, "thread-t4")).includes("devbox"), "a remote space shows its machine");
+});
+
+test("the agent icon carries a status dot for working, blocked and done", async () => {
+  const { el } = await sidebar();
+  const dot = (id) => walk(byId(el, id)).some((e) => e.calls.some(([n, v]) => n === "bg" && v === `theme:${id === "thread-t2-agent" ? "working" : "blocked"}`));
+  assert.ok(dot("thread-t2-agent"), "working dot");
+  assert.ok(dot("thread-t4-agent"), "blocked dot");
+  assert.ok(!walk(byId(el, "thread-t1-agent")).some((e) => e.calls.some(([n, v]) => n === "bg" && /working|blocked|done/.test(String(v)))), "idle has no dot");
+});
+
+test("clicking a card shows its space and tab", async () => {
+  const { el, c } = await sidebar();
+  click(el, "thread-t4", c);
+  assert.deepEqual(world.runs, [["space.select", { id: "s3" }], ["tab.select", { id: "t4" }]]);
+});
+
+test("Settle and Unsettle act on that tab only", async () => {
+  const { el, c } = await sidebar();
+  click(el, "thread-t2-settle", c);
+  click(el, "thread-t3-settle", c);
+  assert.deepEqual(world.runs, [["tab.settle", { id: "t2" }], ["tab.unsettle", { id: "t3" }]]);
+  assert.match(text(byId(el, "thread-t3-settle")), /Unsettle/);
+});
+
+test("Settled folds and stays folded", async () => {
+  const { view, el, c } = await sidebar();
+  click(el, "settled-head", c);
+  const folded = view.render(c);
+  assert.ok(!byId(folded, "thread-t3"), "folded");
+  assert.ok(byId(folded, "thread-t2"), "Active stays");
+  const again = new Threads(); again.init({}, c);
+  assert.ok(!byId(again.render(c), "thread-t3"), "remembered");
+});
+
+test("the selected tab's card is marked", async () => {
+  const { el } = await sidebar();
+  assert.ok(byId(el, "thread-t1").calls.some(([n, v]) => n === "bg" && v === "theme:selected"));
+  assert.ok(!byId(el, "thread-t2").calls.some(([n, v]) => n === "bg" && v === "theme:selected"));
+});
+
+test("initials: two letters, or a leading emoji", () => {
+  assert.equal(initials("Anil's Suno Success"), "AS");
+  assert.equal(initials("general-mobile-apps"), "GM");
+  assert.equal(initials("glockenspiel"), "GL");
+  assert.equal(initials("🚀 launch"), "🚀");
+});
+
+test("agent next/prev follow the card order", async () => {
+  const seen = [], c = cx(), view = new Threads();
+  view.init({}, c);
+  view.publishOrder = (o) => seen.push(o);
+  view.render(c);
+  view.render(c);
+  assert.equal(seen.length, 1, "published once while the order holds");
+  assert.deepEqual(seen.at(-1), ["a2", "a1", "devbox/a4"]);
+});
+
+// Review 2026-12-12 (Codex): folded to the rail on macOS, nothing opened the sidebar again.
+test("the rail has a button that opens the sidebar again", async () => {
+  world.layout = { id: "root", type: "row", children: [{ id: "sidebar", type: "column", size: { px: 76 }, children: [] }] };
+  world.shared["sidebar.width"] = 324;
+  const { el, c } = await sidebar();
+  assert.ok(byId(el, "thread-t2"), "the rail lists threads");
+  click(el, "sidebar-widen", c);
+  assert.deepEqual(world.runs.at(-1), ["layout.resize", { id: "sidebar", px: 324 }]);
+});
+
+// Review 2026-12-12 (Codex): in a split tab the blocked dot sat by the other agent's icon.
+test("a split tab shows the agent that needs you, with its own status", async () => {
+  world.panes.push({ pane: "p5", terminal: "a5", tab: "t1", title: "Approve rm -rf build?", name: null, cwd: "/x", branch: "main", status: "blocked", program: codex, focused: false });
+  world.spaces[0].tabs[0].status = "blocked";
+  const { el } = await sidebar();
+  assert.ok(text(byId(el, "thread-t1-title")).includes("Approve rm -rf build?"));
+  assert.ok(walk(byId(el, "thread-t1-agent")).some((e) => e.calls.some(([n, v]) => n === "bg" && v === "theme:blocked")));
+});
+
+// Review 2026-12-12 (Codex): Claude's hook title was dropped when the terminal title was a path.
+test("the agent's hook title wins over a path in the terminal title", async () => {
+  world.terminals = [{ address: "a3", labels: { "claude.title": "Fix @mention filtering" } }];
+  const { el } = await sidebar();
+  assert.equal(text(byId(el, "thread-t3-title")), "Fix @mention filtering");
+});
+
+test("a space without a color gets one no other space has", async () => {
+  world.shared["space.colors"] = { s1: "ansi6", s2: "ansi3" };
+  await sidebar();
+  const c = world.shared["space.colors"];
+  assert.ok(c.s3 && !["ansi6", "ansi3"].includes(c.s3), JSON.stringify(c));
+});

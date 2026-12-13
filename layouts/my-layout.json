@@ -29,7 +29,7 @@
               "id": "spaces",
               "type": "block",
               "content": {
-                "mod": "my-sidebar"
+                "mod": "my-threads"
               },
               "min": 90
             }
