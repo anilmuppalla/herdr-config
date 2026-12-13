@@ -45,6 +45,8 @@ function world1() {
       { address: "a2", pane: "p2", space: "s2", tab: "t2", status: "working", program: codex, title: "Fix" },
       { address: "devbox/a4", pane: "p4", space: "s3", tab: "t4", status: "blocked", program: claude, title: "OPE-54" },
     ],
+    // Settled state is a label in herdr-core (herdr.settled=<ms>); Herdr's own settled mirrors it.
+    terminals: [{ address: "a3", labels: { "herdr.settled": String(NOW - 86400000 * 2) } }],
     theme: new Proxy({}, { get: (_, k) => `theme:${String(k)}` }),
     exec: (cmd) => (cmd === "scutil" ? { code: 0, stdout: "Anil’s MacBook Pro\n", stderr: "" } : null),
   });
@@ -95,12 +97,17 @@ test("clicking a card shows its space and tab", async () => {
   assert.deepEqual(world.runs, [["space.select", { id: "s3" }], ["tab.select", { id: "t4" }]]);
 });
 
-test("Settle acts on that tab only; a settled row shows its tab, which brings it back", async () => {
+const labels = () => world.execs.filter(([cmd, args]) => cmd === "hc" && args[0] === "label").map(([, args]) => [args[1], args[2].replace(/=\d+$/, "=<now>")]);
+
+test("Settle labels that tab's terminals and mirrors it in Herdr; opening a settled row leaves it settled", async () => {
   const { view, el, c } = await sidebar();
   click(hover(view, el, "thread-t2", c), "thread-t2-settle", c);
+  assert.deepEqual(labels(), [["a2", "herdr.settled=<now>"]]);
   assert.deepEqual(world.runs, [["tab.settle", { id: "t2" }]]);
+  assert.ok(byId(byId(view.render(c), "settled"), "thread-t2"), "listed as settled at once");
   click(el, "thread-t3", c);
   assert.deepEqual(world.runs.slice(1), [["space.select", { id: "s2" }], ["tab.select", { id: "t3" }]]);
+  assert.equal(labels().length, 1, "opening it writes no label (T3: it stays settled)");
 });
 
 // Feedback 2026-12-12: "learn how settle works in T3 and apply it here, also add an un-settle
@@ -125,7 +132,10 @@ test("T3: hovering a settled row shows Un-settle, which moves it back without op
   const btn = byId(hovered, "thread-t3-unsettle");
   assert.ok(btn.calls.some(([n, v]) => n === "tooltip" && v === "Un-settle thread"));
   click(hovered, "thread-t3-unsettle", c);
+  assert.deepEqual(labels(), [["a3", "herdr.settled="]]);
+  assert.match(world.execs.at(-1)[1][3], /^herdr\.unsettled=\d+$/, "un-settling dates it, so auto-settle waits 7 days again");
   assert.deepEqual(world.runs, [["tab.unsettle", { id: "t3" }]]);
+  assert.ok(byId(byId(view.render(c), "threads-scroll"), "thread-t3"), "back in Active at once");
 });
 
 test("T3: settling the open thread opens the next active one first", async () => {
@@ -144,25 +154,12 @@ test("T3: settling shows a toast that un-settles the thread when clicked", async
   const { view, el, c } = await sidebar();
   click(hover(view, el, "thread-t2", c), "thread-t2-settle", c);
   const n = world.notes.at(-1);
-  assert.deepEqual(n.action, { name: "tab.unsettle", args: { id: "t2" } });
+  assert.deepEqual(n.action, { name: "my-threads.undo-1" });
   assert.equal(n.timeout, 5000);
+  view.command("undo-1");
+  assert.deepEqual(labels().at(-1), ["a2", "herdr.settled="]);
 });
 
-test("T3: threads idle for 7 days settle by themselves, unless working, waiting on you or open", async () => {
-  const DAY = 86400000;
-  world.spaces[0].tabs[0].changed_at = NOW - 8 * DAY; // open: stays
-  world.spaces[1].tabs[0].changed_at = NOW - 8 * DAY; // working: stays
-  world.spaces[2].tabs[0].changed_at = NOW - 8 * DAY; // blocked: stays
-  world.spaces[1].tabs.push(tab("old", { changed_at: NOW - 8 * DAY }), tab("new", { changed_at: NOW - 6 * DAY }), tab("unknown"));
-  for (const id of ["old", "new", "unknown"])
-    world.panes.push({ pane: `p-${id}`, terminal: `a-${id}`, tab: id, title: id, name: null, cwd: "/y", branch: "fix", status: null, program: zsh, focused: false });
-  const { view } = await sidebar();
-  view.autoSettle(NOW);
-  assert.deepEqual(world.runs, [["tab.settle", { id: "old" }]]);
-  view.autoSettle(NOW);
-  assert.equal(world.runs.length, 1, "asked once");
-  assert.equal(world.notes.length, 0, "no toast for automatic settling");
-});
 
 // Feedback 2026-12-12: "and also a Settled section at the bottom" (T3Code's sidebar).
 // Passing: Settled is outside the Active list's scroll, below it, shown even when empty; its
@@ -170,6 +167,7 @@ test("T3: threads idle for 7 days settle by themselves, unless working, waiting 
 test("Settled sits at the bottom, one line a thread, the newest ten first", async () => {
   for (let i = 0; i < 12; i++) {
     world.spaces[1].tabs.push(tab(`x${i}`, { settled: true, settled_at: NOW - (i + 1) * 3600000 }));
+    world.terminals.push({ address: `ax${i}`, labels: { "herdr.settled": String(NOW - (i + 1) * 3600000) } });
     world.panes.push({ pane: `px${i}`, terminal: `ax${i}`, tab: `x${i}`, title: `Old thread ${i}`, name: null, cwd: "/y", branch: "fix", status: null, program: zsh, focused: false });
   }
   const { view, el, c } = await sidebar();
@@ -240,7 +238,7 @@ test("a split tab shows the agent that needs you, with its own status", async ()
 
 // Review 2026-12-12 (Codex): Claude's hook title was dropped when the terminal title was a path.
 test("the agent's hook title wins over a path in the terminal title", async () => {
-  world.terminals = [{ address: "a3", labels: { "claude.title": "Fix @mention filtering" } }];
+  world.terminals[0].labels["claude.title"] = "Fix @mention filtering";
   const { el } = await sidebar();
   assert.equal(text(byId(el, "thread-t3-title")), "Fix @mention filtering");
 });
@@ -280,29 +278,86 @@ test("Settled never takes more than about half the sidebar; a narrow card keeps 
   assert.ok(btn.calls.some(([n, v]) => n === "tooltip" && v === "Settle"), "tooltip");
 });
 
-// Review 2026-12-12 (Codex): auto-settle took a state change as proof of quiet, so a tab running a
-// program (a dev server) could settle; a thread auto-settled once never could again; a card that
-// settled under the pointer kept its hover as a settled row.
-test("auto-settle leaves tabs running a program alone, and asks again after new activity", async () => {
-  const DAY = 86400000;
-  world.spaces[1].tabs.push(tab("srv", { changed_at: NOW - 8 * DAY }), tab("quiet", { changed_at: NOW - 8 * DAY }));
-  const vite = { key: "vite", name: "Vite", icon: null, tint: false, agent: false, shell: false };
-  world.panes.push(
-    { pane: "p-srv", terminal: "a-srv", tab: "srv", title: "vite", name: null, cwd: "/y", branch: "fix", status: null, program: vite, focused: false },
-    { pane: "p-quiet", terminal: "a-quiet", tab: "quiet", title: "q", name: null, cwd: "/y", branch: "fix", status: null, program: claude, focused: false });
-  const { view } = await sidebar();
-  view.autoSettle(NOW);
-  assert.deepEqual(world.runs, [["tab.settle", { id: "quiet" }]]);
-  const quiet = world.spaces[1].tabs.find((x) => x.id === "quiet");
-  quiet.changed_at = NOW; // brought back and used
-  view.autoSettle(NOW + 8 * DAY);
-  assert.deepEqual(world.runs.at(-1), ["tab.settle", { id: "quiet" }], "asked again");
-});
+// Review 2026-12-12 (Codex): a card that settled under the pointer kept its hover as a settled row.
 
 test("a card that settles under the pointer is not a hovered settled row", async () => {
   const { view, el, c } = await sidebar();
   hover(view, el, "thread-t2", c);
-  world.spaces[1].tabs[0].settled = true;
-  world.spaces[1].tabs[0].settled_at = NOW;
+  world.terminals.push({ address: "a2", labels: { "herdr.settled": String(NOW) } });
   assert.ok(!byId(view.render(c), "thread-t2-unsettle"));
+});
+
+// Feedback 2026-12-12: auto-settle lived in the sidebar and stopped while Herdr was closed ("thats
+// bad design"); "herdr-task should be doing the auto-settle, perhaps a different task".
+// Passing: the sidebar settles nothing by itself (`herdr-task settle` does, see
+// test_auto_settle.py); it reads the herdr.settled label, shows agent activity since settling as
+// Active at once, mirrors the label into Herdr's own settle, and labels tabs Herdr had settled.
+test("the sidebar settles nothing by itself: herdr-task does", async () => {
+  for (const x of world.spaces[0].tabs) x.changed_at = NOW - 30 * 86400000;
+  world.spaces[0].active = false;
+  await sidebar();
+  assert.deepEqual(labels(), []);
+  assert.ok(!world.runs.some(([n]) => n === "tab.settle"));
+});
+
+test("a label settles a thread on every window; Herdr's own settle follows it", async () => {
+  world.terminals.push({ address: "devbox/a4", labels: { "herdr.settled": String(NOW - 1000) } });
+  world.spaces[1].tabs[1].settled = false; // t3 labeled but shown elsewhere as active
+  const { el } = await sidebar();
+  await settle();
+  assert.ok(byId(byId(el, "settled"), "thread-t4"), "t4 is settled by its label");
+  assert.deepEqual(world.runs.filter(([n]) => n.startsWith("tab.")).sort(), [["tab.settle", { id: "t3" }], ["tab.settle", { id: "t4" }]]);
+});
+
+test("Herdr's settle without the label is undone; the open tab is left to Herdr", async () => {
+  world.terminals = [];
+  localStorage.setItem("threads.labels.migrated", "1");
+  world.spaces[2].tabs[0].settled = true; // t4: settled in Herdr only
+  world.terminals.push({ address: "a1", labels: { "herdr.settled": String(NOW) } }); // t1: open
+  const { el } = await sidebar();
+  await settle();
+  assert.deepEqual(world.runs.filter(([n]) => n.startsWith("tab.")).sort(), [["tab.unsettle", { id: "t3" }], ["tab.unsettle", { id: "t4" }]]);
+  assert.ok(byId(byId(el, "settled"), "thread-t1"), "the open thread stays listed as settled");
+});
+
+test("agent activity after settling shows the thread as active before the daemon clears the label", async () => {
+  world.terminals.push({ address: "a2", labels: { "herdr.settled": String(NOW - 60000) } });
+  world.agents[1].since = NOW - 1000; // working since after it was settled
+  const { el } = await sidebar();
+  assert.ok(byId(byId(el, "threads-scroll"), "thread-t2"));
+});
+
+test("tabs Herdr settled before the label existed are labeled once", async () => {
+  world.terminals = [];
+  const { view } = await sidebar();
+  assert.deepEqual(labels(), [["a3", `herdr.settled=<now>`]]);
+  assert.ok(byId(byId(view.render(cx()), "settled"), "thread-t3"));
+  assert.equal(localStorage.getItem("threads.labels.migrated"), "1");
+});
+
+// Review 2026-12-12 (Codex) on the label build: a failed label write left the sidebar wrong; any
+// agent status change after settling is activity, not only a loud one; each Undo toast must undo
+// its own thread.
+test("a failed label write goes back to what core says", async () => {
+  const { view, el, c } = await sidebar();
+  world.exec = (cmd, args) => (cmd === "hc" && args[0] === "label" ? { code: 1, stdout: "", stderr: "no such terminal" } : null);
+  click(hover(view, el, "thread-t2", c), "thread-t2-settle", c);
+  await settle();
+  assert.ok(byId(byId(view.render(c), "threads-scroll"), "thread-t2"), "still active");
+});
+
+test("an agent that worked and went idle after settling brings the thread back", async () => {
+  world.agents[0].since = NOW; // a1 in t1, idle now, reported after the label
+  world.terminals.push({ address: "a1", labels: { "herdr.settled": String(NOW - 60000) } });
+  const { el } = await sidebar();
+  assert.ok(byId(byId(el, "threads-scroll"), "thread-t1"));
+});
+
+test("each Undo toast un-settles its own thread", async () => {
+  const { view, el, c } = await sidebar();
+  click(hover(view, el, "thread-t2", c), "thread-t2-settle", c);
+  click(hover(view, view.render(c), "thread-t4", c), "thread-t4-settle", c);
+  world.terminals.push({ address: "a2", labels: { "herdr.settled": String(NOW) } }, { address: "devbox/a4", labels: { "herdr.settled": String(NOW) } });
+  view.command("undo-1");
+  assert.deepEqual(labels().at(-1), ["a2", "herdr.settled="]);
 });

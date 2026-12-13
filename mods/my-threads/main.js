@@ -1,20 +1,26 @@
 // The left sidebar as T3Code draws it: every tab is a thread. Active threads are cards that show
 // their space, how long since they changed (Settle on hover), their title, machine and agent with
 // a status dot. Settled threads are one-line rows in a section at the bottom (Un-settle on hover).
-// Settle follows T3Code: the open thread hands over to the next, an Undo toast follows, and
-// threads quiet for 7 days settle by themselves. Every size follows the UI text size. Folded to a
-// rail, the sidebar shows one agent icon per active thread.
+// Settle follows T3Code: the open thread hands over to the next, an Undo toast follows, opening a
+// settled thread leaves it settled, and new agent activity brings it back.
+// Settled state lives in herdr-core as the label herdr.settled=<ms> on every terminal of the tab,
+// so it holds with Herdr closed and every window agrees. `herdr-task settle` (tasks/herdr_settle.py,
+// run by the daemon) settles threads quiet for 7 days and un-settles them on new activity. Herdr's
+// own per-window tab.settle only mirrors the label, to keep settled tabs out of the tab bar.
+// Every size follows the UI text size. Folded to a rail, the sidebar shows one agent icon per
+// active thread.
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { spaces, panes, agents, terminals, setAgentOrder, run, exec, theme, shared, setShared, settings, layout, window, notify, checking } from "herdr";
+import { spaces, panes, agents, terminals, setAgentOrder, run, exec, hc, nextCommand, theme, shared, setShared, settings, layout, window, notify, checking } from "herdr";
 
 const CHROME = "mods/workspace-chrome";
 const ICONS = "mods/my-threads";
 const FOLD_KEY = "threads.settled.folded";
 const SETTLED_SHOWN = 10;
-// T3Code settles a thread after 7 days without activity, unless it is working or waiting on you.
-const AUTO_SETTLE_MS = 7 * 86400000;
-const AUTO_CHECK_MS = 10 * 60000;
+const SETTLED = "herdr.settled"; // the labels, shared with tasks/herdr_settle.py
+const UNSETTLED = "herdr.unsettled"; // when someone un-settled it: auto-settle's 7 days restart
+const WANTED_MS = 10000; // how long a label just written is shown before core must agree
+const MIGRATED_KEY = "threads.labels.migrated";
 
 function find(node, id) {
   if (!node || typeof node !== "object") return null;
@@ -109,10 +115,27 @@ export default class Threads extends View {
     this.order = "";
     this.publishOrder = setAgentOrder;
     this.hovered = null; // the card or row under the pointer: its age gives way to Settle or Un-settle
-    this.autoAsked = new Set(); // tabs auto-settle already asked to settle
+    this.wanted = {}; // tab -> { value, at }: a label just written ("" cleared), shown until core agrees or 10 s pass
+    this.mirrored = {}; // tab -> the Herdr settle state last asked for
+    this.undos = {}; // Undo toast number -> the tab it un-settles
+    this.undoCount = 0;
+    this.migrated = localStorage.getItem(MIGRATED_KEY) === "1";
     if (checking()) return;
-    cx.timer.every(AUTO_CHECK_MS, () => this.autoSettle(Date.now()));
-    cx.spawn(async () => this.autoSettle(Date.now()));
+    // Tabs settled in Herdr before the label existed keep their place: label them once.
+    if (!this.migrated) cx.spawn(async (cx) => {
+      await Promise.all(this.threads().all.filter((x) => x.tab.settled && !x.settled)
+        .map((x) => this.label(x, String(x.tab.settled_at ?? Date.now()))));
+      localStorage.setItem(MIGRATED_KEY, "1");
+      this.migrated = true;
+      cx.notify();
+    });
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const c = await nextCommand();
+        cx.notify(); // ends this loop if a newer build replaced this copy
+        this.command(c);
+      }
+    });
     cx.spawn(async (cx) => {
       for (const [cmd, args] of [["scutil", ["--get", "ComputerName"]], ["hostname", ["-s"]]]) {
         try {
@@ -128,25 +151,72 @@ export default class Threads extends View {
 
   threads() {
     const all = panes(), leads = leadPanes(all);
-    const fresh = new Map(terminals().map((x) => [x.address, x.labels?.["claude.title"]]));
+    const labels = new Map(terminals().map((x) => [x.address, x.labels ?? {}]));
+    const addresses = {};
+    for (const p of all) if (p.terminal) (addresses[p.tab] ??= []).push(p.terminal);
+    const lastReport = {};
+    for (const a of agents()) lastReport[a.tab] = Math.max(lastReport[a.tab] ?? 0, a.since ?? 0);
     const out = [];
     for (const s of spaces()) {
       for (const tab of s.tabs) {
         const lead = leads.get(tab.id);
         if (!lead) continue; // only mod panes (a space's Home): not a thread
+        const marks = addresses[tab.id].map((a) => Number(labels.get(a)?.[SETTLED]) || null);
+        let settledAt = marks.every(Boolean) ? Math.max(...marks) : null;
+        // Any agent status change since settling brings it back now, before the daemon clears the label.
+        if (settledAt && lastReport[tab.id] > settledAt) settledAt = null;
+        const want = this.wanted[tab.id];
+        if (want) {
+          const value = want.value ? Number(want.value) : null;
+          if (value === settledAt || Date.now() - want.at > WANTED_MS) delete this.wanted[tab.id];
+          else settledAt = value;
+        }
         out.push({
-          id: tab.id, tab, space: s, lead,
-          title: threadTitle(tab, lead, fresh.get(lead.terminal)),
+          id: tab.id, tab, space: s, lead, addresses: addresses[tab.id],
+          settled: settledAt != null, settledAt,
+          title: threadTitle(tab, lead, labels.get(lead.terminal)?.["claude.title"]),
           machine: s.machine ?? this.computer,
           selected: s.active && tab.active,
         });
       }
     }
-    const by = (key) => (a, b) => (b.tab[key] ?? -Infinity) - (a.tab[key] ?? -Infinity);
     return {
-      active: out.filter((x) => !x.tab.settled).sort(by("changed_at")),
-      settled: out.filter((x) => x.tab.settled).sort(by("settled_at")),
+      all: out,
+      active: out.filter((x) => !x.settled).sort((a, b) => (b.tab.changed_at ?? -Infinity) - (a.tab.changed_at ?? -Infinity)),
+      settled: out.filter((x) => x.settled).sort((a, b) => b.settledAt - a.settledAt),
     };
+  }
+
+  // Writes the label on every terminal of the tab ("" removes it; un-settling also dates it). The
+  // lists follow at once; if a write fails, they go back to what core says.
+  label(x, value) {
+    const want = (this.wanted[x.id] = { value, at: Date.now() });
+    const kv = value ? [`${SETTLED}=${value}`] : [`${SETTLED}=`, `${UNSETTLED}=${Date.now()}`];
+    return Promise.all(x.addresses.map((a) => hc(["label", a, ...kv]).then((r) => r?.code === 0, () => false)))
+      .then((ok) => { if (!ok.every(Boolean) && this.wanted[x.id] === want) delete this.wanted[x.id]; });
+  }
+
+  // Herdr's own settle is per window and hides a tab from the tab bar: keep it in step with the
+  // label, except for the open tab (Herdr un-settles a tab it shows).
+  mirror(cx, list) {
+    if (!this.migrated) return;
+    for (const x of list) {
+      const want = x.settled && !x.selected;
+      if (want === Boolean(x.tab.settled)) { delete this.mirrored[x.id]; continue; }
+      if (this.mirrored[x.id] === want) continue;
+      this.mirrored[x.id] = want;
+      cx.spawn(async () => run(want ? "tab.settle" : "tab.unsettle", { id: x.id }));
+    }
+  }
+
+  // "undo-<n>": the Undo toast number n, each for its own thread.
+  command(c) {
+    const n = /^undo-(\d+)$/.exec(c ?? "")?.[1];
+    const id = n && this.undos[n];
+    if (!id) return;
+    delete this.undos[n];
+    const x = this.threads().all.find((y) => y.id === id);
+    if (x?.settled) this.unsettle(x);
   }
 
   // agent.next / agent.prev walk the cards top to bottom.
@@ -168,9 +238,11 @@ export default class Threads extends View {
       .when(LOUD.has(status), (el) => el.child(div().size(size * 0.375).rounded(size).flex_none().bg(t[status])));
   }
 
+  // Opening a settled thread leaves it settled, as in T3Code: Herdr un-settles the tab it shows,
+  // but the label stays and the mirror settles it again once you leave.
   show(x) {
     run("space.select", { id: x.space.id });
-    run("tab.select", { id: x.id }); // showing a settled tab also unsettles it
+    run("tab.select", { id: x.id });
   }
 
   // As T3Code: settling the open thread first opens the next active one below it (wrapping),
@@ -181,33 +253,25 @@ export default class Threads extends View {
       const next = [...active.slice(i + 1), ...active.slice(0, Math.max(i, 0))].find((y) => y.id !== x.id);
       if (next) this.show(next);
     }
+    this.label(x, String(Date.now()));
     run("tab.settle", { id: x.id });
+    this.mirrored[x.id] = true;
     this.hovered = null;
-    notify({ title: "Thread settled", body: `${x.title}. Click to undo.`, timeout: 5000, action: { name: "tab.unsettle", args: { id: x.id } } });
+    const n = ++this.undoCount;
+    this.undos[n] = x.id;
+    notify({ title: "Thread settled", body: `${x.title}. Click to undo.`, timeout: 5000, action: { name: `my-threads.undo-${n}` } });
   }
 
-  // Threads quiet for 7 days settle by themselves, as in T3Code: not one that is working, needs
-  // you, finished unseen, or open. Last activity is the tab's last change or its agents' last
-  // report; a tab with neither (a shell since Herdr started) is left alone.
-  // Herdr dates only agents' state changes, so a tab running some other program (a dev server)
-  // is never taken for quiet. Asked once per stretch of quiet: new activity can settle it again.
-  autoSettle(now) {
-    const since = new Map(), busy = new Set();
-    for (const a of agents()) if (a.since != null) since.set(a.tab, Math.max(since.get(a.tab) ?? 0, a.since));
-    for (const p of panes()) if (p.terminal && !p.program?.shell && !p.program?.agent && !p.status) busy.add(p.tab);
-    for (const x of this.threads().active) {
-      if (x.selected || LOUD.has(x.tab.status) || busy.has(x.id)) continue;
-      const last = Math.max(x.tab.changed_at ?? 0, since.get(x.id) ?? 0);
-      const key = `${x.id}@${last}`;
-      if (!last || now - last < AUTO_SETTLE_MS || this.autoAsked.has(key)) continue;
-      this.autoAsked.add(key);
-      run("tab.settle", { id: x.id });
-    }
+  unsettle(x) {
+    this.label(x, "");
+    run("tab.unsettle", { id: x.id });
+    this.mirrored[x.id] = false;
+    this.hovered = null;
   }
 
   // Hover belongs to a card or a settled row, not the tab: one that changes list under the
   // pointer gets no exit event, and must not come back hovered.
-  hoverKey = (x) => `${x.id}:${x.tab.settled ? "settled" : "active"}`;
+  hoverKey = (x) => `${x.id}:${x.settled ? "settled" : "active"}`;
   hoverable(el, x) {
     const key = this.hoverKey(x);
     return el.on_hover((on, cx) => {
@@ -253,14 +317,14 @@ export default class Threads extends View {
     const hovered = this.hovered === this.hoverKey(x);
     const unsettle = div().id(`thread-${x.id}-unsettle`).flex_none().px(S(5)).h(S(22)).flex().items_center().rounded(S(5))
       .text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.raised).text_color(t.foreground)).tooltip("Un-settle thread")
-      .on_click((_e, cx) => { cx.stop_propagation(); this.hovered = null; run("tab.unsettle", { id: x.id }); })
+      .on_click((_e, cx) => { cx.stop_propagation(); this.unsettle(x); })
       .child(svg(`${ICONS}/undo.svg`).size(S(14)).flex_none());
     return this.hoverable(h_flex().id(`thread-${x.id}`), x).flex_none().h(S(30)).px(S(10)).gap(S(8)).items_center().rounded(S(6))
       .cursor_pointer().hover((s) => s.bg(t.hover)).tooltip(`${x.space.name} · ${x.machine}`)
       .on_click(() => this.show(x))
       .child(this.mark(t, x, S(16), true))
       .child(div().id(`thread-${x.id}-title`).flex_1().min_w(0).truncate().text_size(S(13)).text_color(t.muted).child(x.title))
-      .when(!hovered && x.tab.settled_at != null, (el) => el.child(div().flex_none().text_size(S(12)).text_color(t.dim).child(age(x.tab.settled_at))))
+      .when(!hovered, (el) => el.child(div().flex_none().text_size(S(12)).text_color(t.dim).child(age(x.settledAt))))
       .when(hovered, (el) => el.child(unsettle));
   }
 
@@ -296,13 +360,14 @@ export default class Threads extends View {
           .child(svg(`${CHROME}/chevron-down.svg`).size(S(11)).flex_none()).child(`Show ${more} more`)))));
   }
 
-  render(_cx) {
+  render(cx) {
     const t = theme();
     // Every size follows the UI text size; 13 is the default, where the card matches T3Code.
     const k = (Number(settings().ui_font_size) || 13) / 13, S = (px) => px * k;
     assignColors(spaces());
-    const { active, settled } = this.threads();
+    const { all, active, settled } = this.threads();
     this.syncOrder([...active, ...settled]);
+    this.mirror(cx, all);
     if (narrow()) return this.rail(t, active);
     return v_flex().id("threads").size_full().min_h(0).bg(t.chrome)
       .child(v_flex().id("threads-scroll").flex_1().min_h(0).px(S(8)).pt(S(4)).pb(S(8)).gap(S(4)).overflow_y_scrollbar()

@@ -228,8 +228,11 @@ class DispatcherAndParsersTest(unittest.TestCase):
         now = [100.0]
 
         def fake_spawn(args: list[str]) -> FakeProc:
-            started.append(args)
             p = FakeProc()
+            if args == ["settle"]:  # every status change also starts the settle job, in its own lane
+                p.done = True
+                return p
+            started.append(args)
             procs.append(p)
             return p
 

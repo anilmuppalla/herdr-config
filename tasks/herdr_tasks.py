@@ -70,6 +70,7 @@ HEARTBEAT_SEC = 15
 STALE_SEC = 120
 DEBOUNCE_SEC = 15
 RECONCILE_SEC = 60
+SETTLE_SEC = 300  # `herdr-task settle` also runs on every status change
 RECONNECT_SEC = 5
 MAX_CRITIC_ROUNDS = 2
 MAX_GOAL_CHECK_ROUNDS = 2
@@ -406,6 +407,7 @@ class ActionDispatcher:
         self.in_flight: dict[str, float] = {}
         self.running: dict[str, Any] = {}
         self.waiting: dict[str, list[list[str]]] = {}
+        self.settle_again = False
 
     @staticmethod
     def _spawn(args: list[str]) -> subprocess.Popen[bytes]:
@@ -435,6 +437,8 @@ class ActionDispatcher:
         return False
 
     def drain(self) -> None:
+        if self.settle_again and self.clock() - self.in_flight.get("settle", 0) >= DEBOUNCE_SEC:
+            self.settle()
         for lane in list(self.waiting):
             while self.waiting.get(lane) and not self._busy(lane):
                 args = self.waiting[lane].pop(0)
@@ -453,6 +457,10 @@ class ActionDispatcher:
 
     def pr_watch(self) -> None:
         self.start("pr-watch", ["pr-watch", "run"])
+
+    def settle(self) -> None:
+        # A change inside the debounce still gets one scan once it ends.
+        self.settle_again = not self.start("settle", ["settle"])
 
     def dispatch(self, address: str, prev: str | None, status: dict[str, Any], *, new_turn: bool = False) -> None:
         state = status.get("state")
@@ -516,6 +524,7 @@ class ActionDispatcher:
             status = t.get("status") or {}
         prev = self.status.get(address)
         self.status[address] = status.get("state")
+        self.settle()  # new activity can un-settle a thread at once
         self.dispatch(address, prev, status)
 
 
@@ -1307,13 +1316,14 @@ def run_daemon() -> None:
     store = Store()
     tracker = Tracker(store, hc_get)
     dispatcher = ActionDispatcher()
-    log("started (tracking sessions, Neon unblock, critic verify, Herdr reconcile & PR CI watch)")
+    log("started (tracking sessions, Neon unblock, critic verify, Herdr reconcile, PR CI watch & thread settling)")
     while True:
         q: "queue.Queue[dict[str, Any] | None]" = queue.Queue()
         threading.Thread(target=_read_events, args=(q,), daemon=True).start()
         next_beat = 0.0
         next_reconcile = time.time() + 5.0  # reconcile shortly after boot/reconnect
         next_pr_watch = time.time() + 10.0  # check open PR CI shortly after boot/reconnect
+        next_settle = time.time() + 15.0
         while True:
             dispatcher.drain()
             now = time.time()
@@ -1326,8 +1336,11 @@ def run_daemon() -> None:
             if now >= next_pr_watch:
                 dispatcher.pr_watch()
                 next_pr_watch = now + PR_WATCH_SEC
+            if now >= next_settle:
+                dispatcher.settle()
+                next_settle = now + SETTLE_SEC
             try:
-                next_wakeup = min(next_beat, next_reconcile, next_pr_watch)
+                next_wakeup = min(next_beat, next_reconcile, next_pr_watch, next_settle)
                 msg = q.get(timeout=max(0.1, min(1.0, next_wakeup - time.time())))
             except queue.Empty:
                 continue
@@ -1453,6 +1466,8 @@ def main(argv: list[str] | None = None) -> None:
     sub.add_parser("daemon", help="Follow Herdr's terminals, track tasks, and dispatch workers (run by launchd)")
     sub.add_parser("board-data", help="Tasks and daemon health, for the sidebar")
     sub.add_parser("status", help="Show daemon health, Herdr repo dirty state, and worktrees")
+    p_settle = sub.add_parser("settle", help="Settle threads quiet for 7 days and un-settle ones with new activity (T3Code's rules)")
+    p_settle.add_argument("--quiet", action="store_true", help="Suppress JSON stdout (keep log lines)")
 
     p_wake = sub.add_parser("wake", help="Reopen a closed session in a new tab")
     p_wake.add_argument("id")
@@ -1515,6 +1530,15 @@ def main(argv: list[str] | None = None) -> None:
     p_pr_com.add_argument("mode", choices=["on", "off"])
 
     args = p.parse_args(argv)
+    if args.cmd == "settle":  # needs no task store
+        import herdr_settle
+
+        out = herdr_settle.main_run()
+        if out["settled"] or out["unsettled"]:
+            log(f"settle: settled {out['settled']}, unsettled {out['unsettled']}")
+        if not args.quiet:
+            print(json.dumps(out))
+        return
     store = Store()
     if args.cmd == "daemon":
         run_daemon()
